@@ -17,10 +17,8 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Installa dipendenze e browser Playwright
-        run: |
-          pip install -r requirements.txt
-          playwright install chromium --with-deps
+      - name: Installa dipendenze
+        run: pip install -r requirements.txt
 
       - name: Esegui monitoraggio QSR
         env:
