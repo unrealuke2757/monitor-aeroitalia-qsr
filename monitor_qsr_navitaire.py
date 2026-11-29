@@ -82,6 +82,23 @@ def search_availability(token, origin, dest, flight_date):
     return None
 
 
+def find_first_fare_key(node):
+    """Trova la prima fareAvailabilityKey dentro un nodo journey."""
+    if isinstance(node, dict):
+        if node.get("fareAvailabilityKey"):
+            return node["fareAvailabilityKey"]
+        for v in node.values():
+            res = find_first_fare_key(v)
+            if res:
+                return res
+    elif isinstance(node, list):
+        for item in node:
+            res = find_first_fare_key(item)
+            if res:
+                return res
+    return None
+
+
 def extract_flights(avail_json, route, fdate):
     found = []
 
@@ -90,6 +107,9 @@ def extract_flights(avail_json, route, fdate):
             new_ctx = dict(ctx)
             if node.get("journeyKey"):
                 new_ctx["journey_key"] = node["journeyKey"]
+                fkey = find_first_fare_key(node)
+                if fkey:
+                    new_ctx["fare_key"] = fkey
 
             des = node.get("designator")
             if isinstance(des, dict) and des.get("departure"):
@@ -117,6 +137,7 @@ def extract_flights(avail_json, route, fdate):
                     "capacity": int(node.get("capacity") or node.get("lid") or 189),
                     "sold": int(node.get("sold", 0)),
                     "journey_key": new_ctx.get("journey_key"),
+                    "fare_key": new_ctx.get("fare_key"),
                 })
                 return
 
@@ -143,23 +164,47 @@ def minutes_to_departure(std_raw, fdate, std_hhmm, now_rome):
         return None
 
 
-def get_checked_in_from_seatmap(journey_key):
-    if not journey_key:
+def get_checked_in_from_seatmap(journey_key, fare_key):
+    """Aggiunge il volo via GraphQL sellTrip e legge la seatMap Navitaire."""
+    if not journey_key or not fare_key:
         return None
     try:
         tok = get_dotrez_token()
-        requests.post(
+        gql_payload = {
+            "query": (
+                "mutation sellTrip($sellTripRequest: Input_TripSellRequest) {"
+                " tripAddv4(request: $sellTripRequest) { journeys { journeyKey } } }"
+            ),
+            "variables": {
+                "sellTripRequest": {
+                    "preventOverlap": True,
+                    "keys": [{"journeyKey": journey_key, "fareAvailabilityKey": fare_key}],
+                    "currencyCode": "EUR",
+                    "passengers": {"types": [{"count": 1, "type": "ADT"}]},
+                    "infantCount": 0,
+                }
+            },
+        }
+        r_sell = requests.post(
             f"{BASE_DOTREZ}/v2/graph/sellTrip",
             headers=base_headers(tok),
-            json={"keys": [{"journeyKey": journey_key}], "passengers": {"types": [{"type": "ADT", "count": 1}]}},
+            json=gql_payload,
             timeout=20,
         )
-        r_sm = requests.get(
-            f"{BASE_DOTREZ}/v2/graph/bookingData_bundlesAvailability_ssrsAvailability_seatMaps",
-            headers=base_headers(tok),
-            timeout=25,
-        )
-        if r_sm.status_code != 200:
+        if r_sell.status_code != 200 or "errors" in r_sell.text:
+            print(f"[WARN sellTrip] HTTP {r_sell.status_code} -> {r_sell.text[:200]}")
+            return None
+
+        # Legge la seatmap della sessione appena creata
+        sm_json = None
+        for path in ("/nsk/v3/booking/seatmaps", "/nsk/v4/booking/seatmaps", "/nsk/v1/booking/seatmaps"):
+            r_sm = requests.get(f"{BASE_DOTREZ}{path}", headers=base_headers(tok), timeout=25)
+            if r_sm.status_code == 200:
+                sm_json = r_sm.json()
+                break
+
+        if not sm_json:
+            print("[WARN seatmaps] Nessun endpoint REST seatmaps ha risposto 200.")
             return None
 
         counts = {"checked_in": 0, "assigned": 0, "open": 0}
@@ -181,7 +226,7 @@ def get_checked_in_from_seatmap(journey_key):
                 for item in node:
                     walk(item)
 
-        walk(r_sm.json())
+        walk(sm_json)
         return counts["checked_in"] or counts["assigned"]
     except Exception as e:
         print(f"[WARN] Errore seatmap: {e}")
@@ -407,7 +452,7 @@ def main():
         # Aggiorna Checked_In ad ogni passaggio nelle 48h prima del volo, fino a T-3h 10m (190 min)
         mins = minutes_to_departure(fl["std_raw"], fl["fdate"], fl["std"], now_rome)
         if mins is not None and 190 <= mins <= 2880:
-            chk = get_checked_in_from_seatmap(fl["journey_key"])
+            chk = get_checked_in_from_seatmap(fl["journey_key"], fl["fare_key"])
             if chk is not None:
                 checked_in = chk
                 print(f"[CHECK-IN] {fl['route']} {fl['fdate']} {fl['std']} (T-{int(mins)}m) -> Chk: {checked_in}/{fl['sold']}")
