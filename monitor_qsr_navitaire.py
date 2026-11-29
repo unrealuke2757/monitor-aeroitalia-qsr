@@ -13,14 +13,19 @@ ANON_TOKEN_URL = "https://aeroitalia-gateway.azure-api.net/mobileappprod-api/api
 ROUTES = [
     ("QSR", "MXP"),
     ("MXP", "QSR"),
-    # Aggiungi qui altre rotte attive da/per Salerno se necessario
+    ("QSR", "GOA"),
+    ("GOA", "QSR"),
+    ("QSR", "TRS"),
+    ("TRS", "QSR"),
+    ("QSR", "TRN"),
+    ("TRN", "QSR"),
 ]
 DAYS_AHEAD = 7
 SHEET_NAME = "Monitoraggio_Aeroitalia_QSR"
 
 
-def get_headers(token=None):
-    h = {
+def base_headers():
+    return {
         "Ocp-Apim-Subscription-Key": SUB_KEY,
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -28,37 +33,63 @@ def get_headers(token=None):
         "Origin": "https://www.aeroitalia.com",
         "Referer": "https://www.aeroitalia.com/",
     }
-    if token:
-        h["Authorization"] = f"Bearer {token}"
-    return h
 
 
-def get_navitaire_token():
-    """Ottiene il token di sessione anonimo da DotRez."""
-    # Tentativo 1: endpoint DotRez diretto
-    r = requests.post(f"{BASE_DOTREZ}/auth/v1/token", headers=get_headers(), json={}, timeout=20)
-    if r.status_code in (200, 201):
-        data = r.json()
-        token = data.get("data", {}).get("token") or data.get("token")
-        if token:
-            print("[OK] Token ottenuto via /auth/v1/token")
-            return token
+def get_working_auth_header():
+    """Ottiene il token e trova il formato Authorization esatto accettato da DotRez."""
+    r_anon = requests.post(ANON_TOKEN_URL, headers=base_headers(), json={}, timeout=20)
+    anon_token = None
+    if r_anon.status_code in (200, 201):
+        d = r_anon.json()
+        anon_token = d.get("data", {}).get("token") or d.get("token")
+        print(f"[OK] anonymousToken ottenuto (lunghezza {len(str(anon_token))})")
 
-    # Tentativo 2: endpoint website anonymousToken
-    r2 = requests.post(ANON_TOKEN_URL, headers=get_headers(), json={}, timeout=20)
-    if r2.status_code in (200, 201):
-        data = r2.json()
-        token = data.get("data", {}).get("token") or data.get("token")
-        if token:
-            print("[OK] Token ottenuto via anonymousToken")
-            return token
+    dotrez_token = None
+    for auth_val in (None, f"Bearer {anon_token}", anon_token):
+        h = base_headers()
+        if auth_val:
+            h["Authorization"] = auth_val
+        r = requests.post(f"{BASE_DOTREZ}/auth/v1/token", headers=h, json={}, timeout=20)
+        print(f"[TEST /auth/v1/token] auth={'SI' if auth_val else 'NO'} -> HTTP {r.status_code}")
+        if r.status_code in (200, 201):
+            d = r.json()
+            dotrez_token = d.get("data", {}).get("token") or d.get("token")
+            if dotrez_token:
+                print("[OK] DotRez token ottenuto!")
+                break
 
-    raise RuntimeError(f"Impossibile ottenere token. R1={r.status_code} {r.text[:200]} | R2={r2.status_code} {r2.text[:200]}")
+    test_date = (datetime.now(timezone.utc) + timedelta(days=2)).strftime("%Y-%m-%d")
+    test_payload = {
+        "origin": "QSR",
+        "destination": "MXP",
+        "beginDate": test_date,
+        "passengers": {"types": [{"type": "ADT", "count": 1}]},
+        "codes": {"currencyCode": "EUR"},
+        "taxesAndFees": 2,
+    }
+
+    candidates = []
+    if dotrez_token:
+        candidates.extend([dotrez_token, f"Bearer {dotrez_token}"])
+    if anon_token:
+        candidates.extend([anon_token, f"Bearer {anon_token}"])
+
+    for cand in candidates:
+        h = base_headers()
+        h["Authorization"] = cand
+        r = requests.post(f"{BASE_DOTREZ}/nsk/v4/availability/search/simple", headers=h, json=test_payload, timeout=20)
+        label = "Bearer ..." if cand.startswith("Bearer ") else "Raw token"
+        print(f"[TEST availability] {label} -> HTTP {r.status_code}")
+        if r.status_code == 200:
+            return cand
+
+    raise RuntimeError("Nessun formato token ha passato availability (tutti 401/403).")
 
 
-def search_availability(token, origin, dest, flight_date):
-    """Chiama /nsk/v4/availability/search/simple per ottenere i voli e i campi sold."""
+def search_availability(auth_header, origin, dest, flight_date):
     url = f"{BASE_DOTREZ}/nsk/v4/availability/search/simple"
+    h = base_headers()
+    h["Authorization"] = auth_header
     payload = {
         "origin": origin,
         "destination": dest,
@@ -67,7 +98,7 @@ def search_availability(token, origin, dest, flight_date):
         "codes": {"currencyCode": "EUR"},
         "taxesAndFees": 2,
     }
-    r = requests.post(url, headers=get_headers(token), json=payload, timeout=25)
+    r = requests.post(url, headers=h, json=payload, timeout=25)
     if r.status_code != 200:
         print(f"[WARN] Availability {origin}-{dest} {flight_date}: HTTP {r.status_code} -> {r.text[:200]}")
         return None
@@ -75,13 +106,11 @@ def search_availability(token, origin, dest, flight_date):
 
 
 def extract_flights(avail_json):
-    """Estrae numero volo, STD, capacity, sold e journeyKey dal JSON Navitaire."""
     found = []
 
     def walk(node, parent_journey_key=None):
         if isinstance(node, dict):
             jkey = node.get("journeyKey") or parent_journey_key
-            # Cerca nodi con dati di inventario Navitaire (sold / capacity / lid)
             if "sold" in node and any(k in node for k in ("capacity", "lid", "available")):
                 found.append({
                     "flight_number": node.get("flightNumber") or node.get("identifier", {}).get("identifier") or "XZ",
@@ -102,7 +131,6 @@ def extract_flights(avail_json):
 
 
 def is_in_t3h_window(std_str):
-    """True se il volo parte tra 2h 30m e 3h 45m da adesso (finestra check-in)."""
     if not std_str:
         return False
     try:
@@ -115,22 +143,19 @@ def is_in_t3h_window(std_str):
         return False
 
 
-def get_checked_in_from_seatmap(token, journey_key):
-    """Simula la selezione volo (sellTrip) e legge la seatMap per contare i checked-in."""
+def get_checked_in_from_seatmap(auth_header, journey_key):
     if not journey_key:
         return None
+    h = base_headers()
+    h["Authorization"] = auth_header
     try:
-        # 1. Sell trip temporaneo in sessione anonima
-        sell_url = f"{BASE_DOTREZ}/v2/graph/sellTrip"
         requests.post(
-            sell_url,
-            headers=get_headers(token),
+            f"{BASE_DOTREZ}/v2/graph/sellTrip",
+            headers=h,
             json={"keys": [{"journeyKey": journey_key}], "passengers": {"types": [{"type": "ADT", "count": 1}]}},
             timeout=20,
         )
-        # 2. Recupera seatMaps
-        sm_url = f"{BASE_DOTREZ}/v2/graph/bookingData_bundlesAvailability_ssrsAvailability_seatMaps"
-        r = requests.get(sm_url, headers=get_headers(token), timeout=25)
+        r = requests.get(f"{BASE_DOTREZ}/v2/graph/bookingData_bundlesAvailability_ssrsAvailability_seatMaps", headers=h, timeout=25)
         if r.status_code != 200:
             return None
 
@@ -161,7 +186,6 @@ def get_checked_in_from_seatmap(token, journey_key):
 
 
 def get_formatted_sheet():
-    """Apre il Foglio Google e impagina intestazioni, colori e filtri se è vuoto."""
     creds_json = json.loads(os.environ["GOOGLE_CREDENTIALS_JSON"])
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
@@ -186,7 +210,6 @@ def get_formatted_sheet():
             "No_Show_Stimati",
         ]
         sheet.append_row(headers)
-        # Impaginazione: barra intestazione blu scuro, testo bianco grassetto, prima riga bloccata e filtro
         sheet.format("A1:L1", {
             "backgroundColor": {"red": 0.09, "green": 0.22, "blue": 0.42},
             "textFormat": {"foregroundColor": {"red": 1.0, "green": 1.0, "blue": 1.0}, "bold": True},
@@ -199,7 +222,7 @@ def get_formatted_sheet():
 
 def main():
     now_utc = datetime.now(timezone.utc)
-    token = get_navitaire_token()
+    auth_header = get_working_auth_header()
     sheet = get_formatted_sheet()
 
     first_raw_logged = False
@@ -208,14 +231,13 @@ def main():
         route = f"{origin}-{dest}"
         for offset in range(0, DAYS_AHEAD + 1):
             fdate = (now_utc + timedelta(days=offset)).strftime("%Y-%m-%d")
-            avail = search_availability(token, origin, dest, fdate)
+            avail = search_availability(auth_header, origin, dest, fdate)
             if not avail:
                 continue
 
             flights = extract_flights(avail)
             if not flights and not first_raw_logged:
-                # Se la struttura JSON è diversa, stampa un estratto per tarare subito il parser
-                print(f"[DEBUG] Risposta ricevuta per {route} {fdate} ma 0 campi 'sold' trovati. Anteprima JSON:")
+                print(f"[DEBUG] Risposta 200 OK per {route} {fdate} ma 0 campi 'sold' trovati. Anteprima JSON:")
                 print(json.dumps(avail)[:1200])
                 first_raw_logged = True
                 continue
@@ -227,7 +249,7 @@ def main():
 
                 checked = ""
                 if is_in_t3h_window(fl["std"]):
-                    chk = get_checked_in_from_seatmap(token, fl["journey_key"])
+                    chk = get_checked_in_from_seatmap(auth_header, fl["journey_key"])
                     if chk is not None:
                         checked = chk
 
