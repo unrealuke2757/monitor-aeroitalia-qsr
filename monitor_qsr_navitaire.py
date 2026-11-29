@@ -39,28 +39,21 @@ def base_headers(token=None):
 
 
 def get_dotrez_token():
-    """Ottiene il token di sessione DotRez (prova /nsk/v1/token e anonymousToken)."""
-    # 1. Endpoint standard Navitaire DotRez per creare un nuovo token anonimo
     for path in ("/nsk/v1/token", "/nsk/v2/token"):
         r = requests.post(f"{BASE_DOTREZ}{path}", headers=base_headers(), json={}, timeout=20)
-        print(f"[POST {path}] HTTP {r.status_code}")
         if r.status_code in (200, 201):
             d = r.json()
             tok = d.get("data", {}).get("token") or d.get("token")
             if tok:
-                print(f"[OK] Token DotRez ottenuto via {path}!")
+                print(f"[OK] Token DotRez ottenuto via {path}")
                 return tok
 
-    # 2. Fallback: controlla esattamente cosa restituisce anonymousToken
     r_anon = requests.post(ANON_TOKEN_URL, headers=base_headers(), json={}, timeout=20)
-    print(f"[POST anonymousToken] HTTP {r_anon.status_code} | chiavi JSON: {list(r_anon.json().keys()) if r_anon.ok else r_anon.text[:150]}")
     if r_anon.ok:
         d = r_anon.json()
-        # Cerca eventuale dotrezToken o token annidato
         for k in ("dotrezToken", "nskToken", "accessToken", "token"):
             val = d.get(k) or (d.get("data", {}).get(k) if isinstance(d.get("data"), dict) else None)
             if val:
-                print(f"[INFO] Trovato campo '{k}' (inizia con: {str(val)[:25]}...)")
                 return val
 
     raise RuntimeError("Nessun token DotRez valido ottenuto.")
@@ -78,7 +71,6 @@ def search_availability(token, origin, dest, flight_date):
     }
     r = requests.post(url, headers=base_headers(token), json=payload, timeout=25)
     if r.status_code != 200:
-        print(f"[WARN] Availability {origin}-{dest} {flight_date}: HTTP {r.status_code} -> {r.text[:250]}")
         return None
     return r.json()
 
@@ -86,25 +78,43 @@ def search_availability(token, origin, dest, flight_date):
 def extract_flights(avail_json):
     found = []
 
-    def walk(node, parent_journey_key=None):
+    def walk(node, ctx):
         if isinstance(node, dict):
-            jkey = node.get("journeyKey") or parent_journey_key
+            new_ctx = dict(ctx)
+
+            if node.get("journeyKey"):
+                new_ctx["journey_key"] = node["journeyKey"]
+
+            des = node.get("designator")
+            if isinstance(des, dict) and des.get("departure"):
+                new_ctx["std"] = des["departure"]
+            elif node.get("std"):
+                new_ctx["std"] = node["std"]
+
+            ident = node.get("identifier")
+            if isinstance(ident, dict) and ident.get("identifier"):
+                cc = ident.get("carrierCode") or "XZ"
+                new_ctx["flight_number"] = f"{cc}{ident['identifier']}"
+            elif node.get("flightNumber"):
+                new_ctx["flight_number"] = str(node["flightNumber"])
+
             if "sold" in node and any(k in node for k in ("capacity", "lid", "available")):
                 found.append({
-                    "flight_number": node.get("flightNumber") or node.get("identifier", {}).get("identifier") or "XZ",
-                    "std": node.get("std") or node.get("departureDate") or "",
+                    "flight_number": new_ctx.get("flight_number", "XZ"),
+                    "std": new_ctx.get("std", ""),
                     "capacity": int(node.get("capacity") or node.get("lid") or 189),
                     "sold": int(node.get("sold", 0)),
-                    "journey_key": jkey,
+                    "journey_key": new_ctx.get("journey_key"),
                 })
                 return
+
             for v in node.values():
-                walk(v, jkey)
+                walk(v, new_ctx)
         elif isinstance(node, list):
             for item in node:
-                walk(item, parent_journey_key)
+                walk(item, ctx)
 
-    walk(avail_json)
+    walk(avail_json, {})
     return found
 
 
@@ -165,31 +175,34 @@ def get_checked_in_from_seatmap(token, journey_key):
         return None
 
 
-def get_formatted_sheet():
+def get_sheet_and_client():
     creds_json = json.loads(os.environ["GOOGLE_CREDENTIALS_JSON"])
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
         "https://www.googleapis.com/auth/drive",
     ]
     creds = Credentials.from_service_account_info(creds_json, scopes=scopes)
-    sheet = gspread.authorize(creds).open(SHEET_NAME).sheet1
+    spreadsheet = gspread.authorize(creds).open(SHEET_NAME)
+    sheet = spreadsheet.sheet1
 
-    if not sheet.get_all_values():
-        headers = [
+    # Crea intestazione in A1:L1 se manca
+    col_a = sheet.col_values(1)
+    if not col_a:
+        headers = [[
             "Timestamp_UTC",
-            "Tipo_Rilevazione",
+            "Tipo",
             "Data_Volo",
             "STD",
             "Rotta",
-            "Numero_Volo",
+            "Volo",
             "Capacity",
-            "Sold_Navitaire",
+            "Sold",
             "Checked_In",
-            "Load_Factor_Sold_%",
-            "Load_Factor_Checkin_%",
-            "No_Show_Stimati",
-        ]
-        sheet.append_row(headers)
+            "LF_Sold_%",
+            "LF_Checkin_%",
+            "No_Show",
+        ]]
+        sheet.update("A1:L1", headers, value_input_option="USER_ENTERED")
         sheet.format("A1:L1", {
             "backgroundColor": {"red": 0.09, "green": 0.22, "blue": 0.42},
             "textFormat": {"foregroundColor": {"red": 1.0, "green": 1.0, "blue": 1.0}, "bold": True},
@@ -197,15 +210,16 @@ def get_formatted_sheet():
         })
         sheet.freeze(rows=1)
         sheet.set_basic_filter("A1:L1000")
-    return sheet
+
+    return spreadsheet, sheet
 
 
 def main():
     now_utc = datetime.now(timezone.utc)
     token = get_dotrez_token()
-    sheet = get_formatted_sheet()
+    spreadsheet, sheet = get_sheet_and_client()
 
-    first_raw_logged = False
+    rows_to_write = []
 
     for origin, dest in ROUTES:
         route = f"{origin}-{dest}"
@@ -215,14 +229,7 @@ def main():
             if not avail:
                 continue
 
-            flights = extract_flights(avail)
-            if not flights and not first_raw_logged:
-                print(f"[DEBUG] 200 OK per {route} {fdate} ma 0 campi 'sold' trovati. Anteprima JSON:")
-                print(json.dumps(avail)[:1500])
-                first_raw_logged = True
-                continue
-
-            for fl in flights:
+            for fl in extract_flights(avail):
                 cap = fl["capacity"]
                 sold = fl["sold"]
                 lf_sold = round((sold / cap) * 100, 1) if cap else 0
@@ -236,12 +243,13 @@ def main():
                 lf_chk = round((checked / cap) * 100, 1) if isinstance(checked, int) and cap else ""
                 no_show = (sold - checked) if isinstance(checked, int) else ""
                 tipo = "T3H_CHECKIN" if isinstance(checked, int) else "DAILY_SOLD"
+                std_clean = fl["std"][11:16] if len(fl["std"]) >= 16 else fl["std"]
 
                 row = [
                     now_utc.strftime("%Y-%m-%d %H:%M"),
                     tipo,
                     fdate,
-                    fl["std"],
+                    std_clean,
                     route,
                     fl["flight_number"],
                     cap,
@@ -251,8 +259,38 @@ def main():
                     lf_chk,
                     no_show,
                 ]
-                print(f"[{tipo}] {route} {fdate} ({fl['flight_number']}) | Sold: {sold}/{cap} ({lf_sold}%) | Chk: {checked}")
-                sheet.append_row(row)
+                print(f"[{tipo}] {route} {fdate} {std_clean} ({fl['flight_number']}) | Sold: {sold}/{cap} ({lf_sold}%) | Chk: {checked}")
+                rows_to_write.append(row)
+
+    if rows_to_write:
+        # Calcola la prima riga vuota in colonna A e scrive con coordinate fisse (zero scalette!)
+        next_row = len(sheet.col_values(1)) + 1
+        end_row = next_row + len(rows_to_write) - 1
+        cell_range = f"A{next_row}:L{end_row}"
+
+        # Espande il foglio se serve
+        if end_row > sheet.row_count:
+            sheet.add_rows(end_row - sheet.row_count + 50)
+
+        sheet.update(cell_range, rows_to_write, value_input_option="USER_ENTERED")
+
+        # Centra tutte le celle appena scritte
+        sheet.format(cell_range, {"horizontalAlignment": "CENTER"})
+
+        # Allarga automaticamente le colonne A-L
+        spreadsheet.batch_update({
+            "requests": [{
+                "autoResizeDimensions": {
+                    "dimensions": {
+                        "sheetId": sheet.id,
+                        "dimension": "COLUMNS",
+                        "startIndex": 0,
+                        "endIndex": 12,
+                    }
+                }
+            }]
+        })
+        print(f"[OK] Scritte e impaginate {len(rows_to_write)} righe in {cell_range}.")
 
 
 if __name__ == "__main__":
