@@ -30,8 +30,6 @@ WINTER_END = date(2027, 3, 27)
 SHEET_NAME = "Monitoraggio_Aeroitalia_QSR"
 ROME_TZ = ZoneInfo("Europe/Rome")
 
-DEBUG_PRINTED = False
-
 
 def log(msg):
     print(msg, flush=True)
@@ -172,7 +170,6 @@ def minutes_to_departure(std_raw, fdate, std_hhmm, now_rome):
 
 
 def get_checked_in_from_seatmap(journey_key, fare_key):
-    global DEBUG_PRINTED
     if not journey_key or not fare_key:
         return None
     try:
@@ -211,17 +208,16 @@ def get_checked_in_from_seatmap(journey_key, fare_key):
         if not sm_json:
             return None
 
-        seat_stats = {}
-        samples = []
+        not_open_seats = 0
 
         def walk(node):
+            nonlocal not_open_seats
             if isinstance(node, dict):
                 unit_type = str(node.get("type", "")).upper()
                 if "availability" in node and unit_type in ("1", "SEAT"):
                     val = str(node["availability"]).upper()
-                    seat_stats[val] = seat_stats.get(val, 0) + 1
-                    if len(samples) < 3:
-                        samples.append(node)
+                    if val not in ("5", "OPEN", "AVAILABLE"):
+                        not_open_seats += 1
                     return
                 for v in node.values():
                     walk(v)
@@ -230,16 +226,7 @@ def get_checked_in_from_seatmap(journey_key, fare_key):
                     walk(item)
 
         walk(sm_json)
-        if not DEBUG_PRINTED:
-            DEBUG_PRINTED = True
-            log(f"[DEBUG SEATMAP] Codici: {seat_stats} | Esempi: {samples}")
-
-        # Contiamo i posti non liberi (escludendo '5'/OPEN e '7'/bloccato-non vendibile se così mappato)
-        occupied = sum(
-            cnt for code, cnt in seat_stats.items()
-            if code not in ("5", "7", "OPEN", "AVAILABLE")
-        )
-        return occupied
+        return not_open_seats
     except Exception as e:
         log(f"[WARN] Errore seatmap: {e}")
         return None
@@ -465,6 +452,7 @@ def main():
             sold_ieri = fl["sold"]
             checked_in = None
 
+        # Aggiorna Checked_In ad ogni passaggio nelle 48h prima del volo, fino a T-3h 10m (190 min)
         mins = minutes_to_departure(fl["std_raw"], fl["fdate"], fl["std"], now_rome)
         if mins is not None and 190 <= mins <= 2880:
             chk = get_checked_in_from_seatmap(fl["journey_key"], fl["fare_key"])
