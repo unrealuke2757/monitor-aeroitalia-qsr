@@ -34,30 +34,36 @@ def base_headers(token=None):
         "referer": "https://book.aeroitalia.com/",
     }
     if token:
-        h["authorization"] = token  # Token grezzo, senza "Bearer"
+        h["authorization"] = token
     return h
 
 
 def get_dotrez_token():
-    """1) Prende anonymousToken -> 2) Lo scambia via PUT su /dotrezprod/api/auth/v1/token."""
-    r1 = requests.post(ANON_TOKEN_URL, headers=base_headers(), json={}, timeout=20)
-    r1.raise_for_status()
-    d1 = r1.json()
-    anon_token = d1.get("data", {}).get("token") or d1.get("token")
-    if not anon_token:
-        raise RuntimeError(f"anonymousToken vuoto: {d1}")
-    print("[OK] anonymousToken ottenuto")
+    """Ottiene il token di sessione DotRez (prova /nsk/v1/token e anonymousToken)."""
+    # 1. Endpoint standard Navitaire DotRez per creare un nuovo token anonimo
+    for path in ("/nsk/v1/token", "/nsk/v2/token"):
+        r = requests.post(f"{BASE_DOTREZ}{path}", headers=base_headers(), json={}, timeout=20)
+        print(f"[POST {path}] HTTP {r.status_code}")
+        if r.status_code in (200, 201):
+            d = r.json()
+            tok = d.get("data", {}).get("token") or d.get("token")
+            if tok:
+                print(f"[OK] Token DotRez ottenuto via {path}!")
+                return tok
 
-    # PUT con body vuoto (content-length: 0)
-    r2 = requests.put(f"{BASE_DOTREZ}/auth/v1/token", headers=base_headers(anon_token), data=b"", timeout=20)
-    print(f"[PUT /auth/v1/token] HTTP {r2.status_code}")
-    r2.raise_for_status()
-    d2 = r2.json()
-    dotrez_token = d2.get("data", {}).get("token") or d2.get("token")
-    if not dotrez_token:
-        raise RuntimeError(f"DotRez token vuoto: {d2}")
-    print("[OK] DotRez token attivo!")
-    return dotrez_token
+    # 2. Fallback: controlla esattamente cosa restituisce anonymousToken
+    r_anon = requests.post(ANON_TOKEN_URL, headers=base_headers(), json={}, timeout=20)
+    print(f"[POST anonymousToken] HTTP {r_anon.status_code} | chiavi JSON: {list(r_anon.json().keys()) if r_anon.ok else r_anon.text[:150]}")
+    if r_anon.ok:
+        d = r_anon.json()
+        # Cerca eventuale dotrezToken o token annidato
+        for k in ("dotrezToken", "nskToken", "accessToken", "token"):
+            val = d.get(k) or (d.get("data", {}).get(k) if isinstance(d.get("data"), dict) else None)
+            if val:
+                print(f"[INFO] Trovato campo '{k}' (inizia con: {str(val)[:25]}...)")
+                return val
+
+    raise RuntimeError("Nessun token DotRez valido ottenuto.")
 
 
 def search_availability(token, origin, dest, flight_date):
