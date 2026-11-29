@@ -30,6 +30,8 @@ WINTER_END = date(2027, 3, 27)
 SHEET_NAME = "Monitoraggio_Aeroitalia_QSR"
 ROME_TZ = ZoneInfo("Europe/Rome")
 
+DEBUG_PRINTED = False
+
 
 def log(msg):
     print(msg, flush=True)
@@ -170,6 +172,7 @@ def minutes_to_departure(std_raw, fdate, std_hhmm, now_rome):
 
 
 def get_checked_in_from_seatmap(journey_key, fare_key):
+    global DEBUG_PRINTED
     if not journey_key or not fare_key:
         return None
     try:
@@ -196,7 +199,6 @@ def get_checked_in_from_seatmap(journey_key, fare_key):
             timeout=20,
         )
         if r_sell.status_code != 200 or "errors" in r_sell.text:
-            log(f"[WARN sellTrip] HTTP {r_sell.status_code} -> {r_sell.text[:200]}")
             return None
 
         sm_json = None
@@ -207,10 +209,10 @@ def get_checked_in_from_seatmap(journey_key, fare_key):
                 break
 
         if not sm_json:
-            log("[WARN seatmaps] Nessun endpoint REST seatmaps ha risposto 200.")
             return None
 
         seat_stats = {}
+        samples = []
 
         def walk(node):
             if isinstance(node, dict):
@@ -218,6 +220,8 @@ def get_checked_in_from_seatmap(journey_key, fare_key):
                 if "availability" in node and unit_type in ("1", "SEAT"):
                     val = str(node["availability"]).upper()
                     seat_stats[val] = seat_stats.get(val, 0) + 1
+                    if len(samples) < 3:
+                        samples.append(node)
                     return
                 for v in node.values():
                     walk(v)
@@ -226,11 +230,14 @@ def get_checked_in_from_seatmap(journey_key, fare_key):
                     walk(item)
 
         walk(sm_json)
-        log(f"[DEBUG SEATMAP] Codici sedili reali: {seat_stats}")
+        if not DEBUG_PRINTED:
+            DEBUG_PRINTED = True
+            log(f"[DEBUG SEATMAP] Codici: {seat_stats} | Esempi: {samples}")
 
+        # Contiamo i posti non liberi (escludendo '5'/OPEN e '7'/bloccato-non vendibile se così mappato)
         occupied = sum(
             cnt for code, cnt in seat_stats.items()
-            if code in ("1", "3", "11", "12", "13", "ASSIGNED", "CHECKEDIN", "CHECKED_IN", "OCCUPIED", "RESERVED", "UNAVAILABLE")
+            if code not in ("5", "7", "OPEN", "AVAILABLE")
         )
         return occupied
     except Exception as e:
@@ -331,7 +338,7 @@ def write_winter_tab(spreadsheet, ws, db):
     if len(matrix) > ws.row_count:
         ws.add_rows(len(matrix) - ws.row_count + 100)
 
-    ws.update(f"A1:O{len(matrix)}", matrix, value_input_option="USER_ENTERED")
+    ws.update(values=matrix, range_name=f"A1:O{len(matrix)}", value_input_option="USER_ENTERED")
     ws.format("A1:O1", {
         "backgroundColor": {"red": 0.09, "green": 0.22, "blue": 0.42},
         "textFormat": {"foregroundColor": {"red": 1.0, "green": 1.0, "blue": 1.0}, "bold": True},
@@ -384,7 +391,7 @@ def write_dashboard_tab(spreadsheet, ws, db, ts_str):
         matrix.append([m] + aggregate_group(m_fl))
 
     ws.clear()
-    ws.update(f"A1:L{len(matrix)}", matrix, value_input_option="USER_ENTERED")
+    ws.update(values=matrix, range_name=f"A1:L{len(matrix)}", value_input_option="USER_ENTERED")
     ws.format("A1:L1", {"textFormat": {"bold": True, "fontSize": 12}})
     for r_idx in header_rows:
         ws.format(f"A{r_idx}:L{r_idx}", {
