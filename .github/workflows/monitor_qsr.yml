@@ -23,4 +23,4 @@ jobs:
       - name: Esegui monitoraggio QSR
         env:
           GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
-        run: python monitor_qsr_navitaire.py
+        run: python -u monitor_qsr_navitaire.py
