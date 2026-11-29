@@ -13,6 +13,8 @@ BASE_DOTREZ = "https://aeroitalia-gateway.azure-api.net/dotrezprod/api"
 ANON_TOKEN_URL = "https://aeroitalia-gateway.azure-api.net/mobileappprod-api/api/user/v1/website/anonymousToken"
 
 ROUTES = [
+    ("QSR", "LIN"),
+    ("LIN", "QSR"),
     ("QSR", "MXP"),
     ("MXP", "QSR"),
     ("QSR", "GOA"),
@@ -201,7 +203,6 @@ def get_or_create_tab(spreadsheet, title, cols=15):
 
 
 def load_existing_flights(ws):
-    """Carica i voli già presenti in Winter_Voli per preservare storico, Sold_Ieri e Checked_In."""
     rows = ws.get_all_values()
     db = {}
     if len(rows) <= 1:
@@ -210,7 +211,7 @@ def load_existing_flights(ws):
     for r in rows[1:]:
         if len(r) < 15 or not r[0]:
             continue
-        key = (r[0], r[3], r[4])  # (Data_Volo, Rotta, Volo)
+        key = (r[0], r[3], r[4])
         db[key] = {
             "fdate": r[0],
             "month": r[1],
@@ -227,7 +228,6 @@ def load_existing_flights(ws):
 
 
 def aggregate_group(flights_list):
-    """Calcola i totali e le variazioni giornaliere per un insieme di voli."""
     n_voli = len(flights_list)
     cap = sum(f["capacity"] for f in flights_list)
     sold_ieri = sum(f["sold_ieri"] for f in flights_list)
@@ -262,14 +262,11 @@ def write_winter_tab(spreadsheet, ws, db):
 
     matrix = [headers]
     for f in sorted_items:
-        cap = f["capacity"]
-        s_ieri = f["sold_ieri"]
-        s_oggi = f["sold_oggi"]
+        cap, s_ieri, s_oggi = f["capacity"], f["sold_ieri"], f["sold_oggi"]
         delta_s = s_oggi - s_ieri
         lf_ieri = round((s_ieri / cap) * 100, 1) if cap else 0.0
         lf_oggi = round((s_oggi / cap) * 100, 1) if cap else 0.0
         delta_lf = round(lf_oggi - lf_ieri, 1)
-
         chk = f["checked_in"]
         lf_chk = round((chk / cap) * 100, 1) if (chk is not None and cap) else ""
         no_show = (s_oggi - chk) if chk is not None else ""
@@ -310,10 +307,8 @@ def write_dashboard_tab(spreadsheet, ws, db, ts_str):
         "LF_Sold_%", "Delta_LF_%", "Voli_Chk", "Checked_In", "LF_Checkin_%", "No_Show"
     ]
 
-    matrix = []
-    header_rows = []
+    matrix, header_rows = [], []
 
-    # 1. TOTALE GENERALE SEASON
     matrix.append([f"DASHBOARD WINTER QSR (Aggiornato: {ts_str})"] + [""] * 11)
     matrix.append(["1. TOTALE GENERALE SEASON"] + [""] * 11)
     matrix.append(cols_header)
@@ -321,30 +316,25 @@ def write_dashboard_tab(spreadsheet, ws, db, ts_str):
     matrix.append(["TOTALE SEASON"] + aggregate_group(all_fl))
     matrix.append([""] * 12)
 
-    # 2. TOTALI PER ROTTA
     matrix.append(["2. TOTALI PER ROTTA"] + [""] * 11)
     matrix.append(cols_header)
     header_rows.append(len(matrix))
-    routes_order = [f"{o}-{d}" for o, d in ROUTES]
-    for r in routes_order:
+    for o, d in ROUTES:
+        r = f"{o}-{d}"
         r_fl = [f for f in all_fl if f["route"] == r]
         if r_fl:
             matrix.append([r] + aggregate_group(r_fl))
     matrix.append([""] * 12)
 
-    # 3. TOTALI PER MESE
     matrix.append(["3. TOTALI PER MESE"] + [""] * 11)
     matrix.append(cols_header)
     header_rows.append(len(matrix))
-    months = sorted({f["month"] for f in all_fl})
-    for m in months:
+    for m in sorted({f["month"] for f in all_fl}):
         m_fl = [f for f in all_fl if f["month"] == m]
         matrix.append([m] + aggregate_group(m_fl))
 
     ws.clear()
     ws.update(f"A1:L{len(matrix)}", matrix, value_input_option="USER_ENTERED")
-
-    # Formattazione pulita
     ws.format("A1:L1", {"textFormat": {"bold": True, "fontSize": 12}})
     for r_idx in header_rows:
         ws.format(f"A{r_idx}:L{r_idx}", {
@@ -370,7 +360,6 @@ def main():
     ts_str = now_rome.strftime("%Y-%m-%d %H:%M")
 
     is_manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-    # Scansione completa Winter 1 volta al giorno tra le 08:00 e le 08:14 IT (oppure manuale)
     do_full_winter = is_manual or (now_rome.hour == 8 and now_rome.minute < 15)
 
     creds_json = json.loads(os.environ["GOOGLE_CREDENTIALS_JSON"])
@@ -383,18 +372,13 @@ def main():
     db = load_existing_flights(ws_winter)
     token = get_dotrez_token()
 
-    # Decide quali giorni interrogare: tutta la Winter alle 08:00/manuale, solo oggi+domani ogni 15 min
-    if do_full_winter:
-        total_days = (WINTER_END - today).days + 1
-    else:
-        total_days = 2
-
+    total_days = (WINTER_END - today).days + 1 if do_full_winter else 3
     tasks = [
         (origin, dest, (today + timedelta(days=d)).strftime("%Y-%m-%d"))
         for d in range(total_days)
         for (origin, dest) in ROUTES
     ]
-    print(f"Avvio rilevazione ({'WINTER COMPLETA' if do_full_winter else 'CHECK-IN T-3h10m'}): {len(tasks)} chiamate...")
+    print(f"Avvio rilevazione ({'WINTER COMPLETA' if do_full_winter else 'CHECK-IN PERIODICO'}): {len(tasks)} chiamate...")
 
     fetched = []
     with ThreadPoolExecutor(max_workers=10) as ex:
@@ -408,34 +392,25 @@ def main():
             if avail:
                 fetched.extend(extract_flights(avail, route, fdate))
 
-    updated_any = False
     for fl in fetched:
         key = (fl["fdate"], fl["route"], fl["flight_number"])
         old = db.get(key)
 
-        # Gestione variazione giornaliera (Sold_Ieri vs Sold_Oggi)
         if old:
             old_date = old["last_update"][:10] if old["last_update"] else ""
-            if old_date != today_str:
-                # Nuovo giorno: il Sold di ieri diventa la base per il delta di oggi
-                sold_ieri = old["sold_oggi"]
-            else:
-                # Stesso giorno: mantieni Sold_Ieri invariato così il delta giornaliero non si azzera
-                sold_ieri = old["sold_ieri"]
+            sold_ieri = old["sold_oggi"] if old_date != today_str else old["sold_ieri"]
             checked_in = old["checked_in"]
         else:
-            # Primo inserimento assoluto del volo
             sold_ieri = fl["sold"]
             checked_in = None
 
-        # Controllo Check-in a 3h 10m (190 min) prima della partenza -> finestra 175-205 min
+        # Aggiorna Checked_In ad ogni passaggio nelle 48h prima del volo, fino a T-3h 10m (190 min)
         mins = minutes_to_departure(fl["std_raw"], fl["fdate"], fl["std"], now_rome)
-        if checked_in is None and mins is not None and 175 <= mins <= 205:
-            print(f"[T-3h10m] Lettura seatmap {fl['route']} {fl['fdate']} {fl['std']} ({fl['flight_number']})...")
+        if mins is not None and 190 <= mins <= 2880:
             chk = get_checked_in_from_seatmap(fl["journey_key"])
             if chk is not None:
                 checked_in = chk
-                print(f"  -> Checked_In rilevati: {checked_in} (Sold: {fl['sold']})")
+                print(f"[CHECK-IN] {fl['route']} {fl['fdate']} {fl['std']} (T-{int(mins)}m) -> Chk: {checked_in}/{fl['sold']}")
 
         db[key] = {
             "fdate": fl["fdate"],
@@ -449,14 +424,11 @@ def main():
             "checked_in": checked_in,
             "last_update": ts_str,
         }
-        updated_any = True
 
-    if updated_any:
+    if fetched:
         write_winter_tab(spreadsheet, ws_winter, db)
         write_dashboard_tab(spreadsheet, ws_dash, db, ts_str)
-        print(f"[OK] Sovrascritte {len(db)} righe in Winter_Voli e aggiornata Dashboard_Totali.")
-    else:
-        print("[INFO] Nessun aggiornamento necessario in questo ciclo.")
+        print(f"[OK] Aggiornati Winter_Voli ({len(db)} voli) e Dashboard_Totali.")
 
 
 if __name__ == "__main__":
