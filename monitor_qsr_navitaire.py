@@ -24,72 +24,44 @@ DAYS_AHEAD = 7
 SHEET_NAME = "Monitoraggio_Aeroitalia_QSR"
 
 
-def base_headers():
-    return {
-        "Ocp-Apim-Subscription-Key": SUB_KEY,
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0",
-        "Origin": "https://www.aeroitalia.com",
-        "Referer": "https://www.aeroitalia.com/",
+def base_headers(token=None):
+    h = {
+        "ocp-apim-subscription-key": SUB_KEY,
+        "content-type": "application/json",
+        "accept": "*/*",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "origin": "https://book.aeroitalia.com",
+        "referer": "https://book.aeroitalia.com/",
     }
+    if token:
+        h["authorization"] = token  # Token grezzo, senza "Bearer"
+    return h
 
 
-def get_working_auth_header():
-    """Ottiene il token e trova il formato Authorization esatto accettato da DotRez."""
-    r_anon = requests.post(ANON_TOKEN_URL, headers=base_headers(), json={}, timeout=20)
-    anon_token = None
-    if r_anon.status_code in (200, 201):
-        d = r_anon.json()
-        anon_token = d.get("data", {}).get("token") or d.get("token")
-        print(f"[OK] anonymousToken ottenuto (lunghezza {len(str(anon_token))})")
+def get_dotrez_token():
+    """1) Prende anonymousToken -> 2) Lo scambia via PUT su /dotrezprod/api/auth/v1/token."""
+    r1 = requests.post(ANON_TOKEN_URL, headers=base_headers(), json={}, timeout=20)
+    r1.raise_for_status()
+    d1 = r1.json()
+    anon_token = d1.get("data", {}).get("token") or d1.get("token")
+    if not anon_token:
+        raise RuntimeError(f"anonymousToken vuoto: {d1}")
+    print("[OK] anonymousToken ottenuto")
 
-    dotrez_token = None
-    for auth_val in (None, f"Bearer {anon_token}", anon_token):
-        h = base_headers()
-        if auth_val:
-            h["Authorization"] = auth_val
-        r = requests.post(f"{BASE_DOTREZ}/auth/v1/token", headers=h, json={}, timeout=20)
-        print(f"[TEST /auth/v1/token] auth={'SI' if auth_val else 'NO'} -> HTTP {r.status_code}")
-        if r.status_code in (200, 201):
-            d = r.json()
-            dotrez_token = d.get("data", {}).get("token") or d.get("token")
-            if dotrez_token:
-                print("[OK] DotRez token ottenuto!")
-                break
-
-    test_date = (datetime.now(timezone.utc) + timedelta(days=2)).strftime("%Y-%m-%d")
-    test_payload = {
-        "origin": "QSR",
-        "destination": "MXP",
-        "beginDate": test_date,
-        "passengers": {"types": [{"type": "ADT", "count": 1}]},
-        "codes": {"currencyCode": "EUR"},
-        "taxesAndFees": 2,
-    }
-
-    candidates = []
-    if dotrez_token:
-        candidates.extend([dotrez_token, f"Bearer {dotrez_token}"])
-    if anon_token:
-        candidates.extend([anon_token, f"Bearer {anon_token}"])
-
-    for cand in candidates:
-        h = base_headers()
-        h["Authorization"] = cand
-        r = requests.post(f"{BASE_DOTREZ}/nsk/v4/availability/search/simple", headers=h, json=test_payload, timeout=20)
-        label = "Bearer ..." if cand.startswith("Bearer ") else "Raw token"
-        print(f"[TEST availability] {label} -> HTTP {r.status_code}")
-        if r.status_code == 200:
-            return cand
-
-    raise RuntimeError("Nessun formato token ha passato availability (tutti 401/403).")
+    # PUT con body vuoto (content-length: 0)
+    r2 = requests.put(f"{BASE_DOTREZ}/auth/v1/token", headers=base_headers(anon_token), data=b"", timeout=20)
+    print(f"[PUT /auth/v1/token] HTTP {r2.status_code}")
+    r2.raise_for_status()
+    d2 = r2.json()
+    dotrez_token = d2.get("data", {}).get("token") or d2.get("token")
+    if not dotrez_token:
+        raise RuntimeError(f"DotRez token vuoto: {d2}")
+    print("[OK] DotRez token attivo!")
+    return dotrez_token
 
 
-def search_availability(auth_header, origin, dest, flight_date):
+def search_availability(token, origin, dest, flight_date):
     url = f"{BASE_DOTREZ}/nsk/v4/availability/search/simple"
-    h = base_headers()
-    h["Authorization"] = auth_header
     payload = {
         "origin": origin,
         "destination": dest,
@@ -98,9 +70,9 @@ def search_availability(auth_header, origin, dest, flight_date):
         "codes": {"currencyCode": "EUR"},
         "taxesAndFees": 2,
     }
-    r = requests.post(url, headers=h, json=payload, timeout=25)
+    r = requests.post(url, headers=base_headers(token), json=payload, timeout=25)
     if r.status_code != 200:
-        print(f"[WARN] Availability {origin}-{dest} {flight_date}: HTTP {r.status_code} -> {r.text[:200]}")
+        print(f"[WARN] Availability {origin}-{dest} {flight_date}: HTTP {r.status_code} -> {r.text[:250]}")
         return None
     return r.json()
 
@@ -143,19 +115,21 @@ def is_in_t3h_window(std_str):
         return False
 
 
-def get_checked_in_from_seatmap(auth_header, journey_key):
+def get_checked_in_from_seatmap(token, journey_key):
     if not journey_key:
         return None
-    h = base_headers()
-    h["Authorization"] = auth_header
     try:
         requests.post(
             f"{BASE_DOTREZ}/v2/graph/sellTrip",
-            headers=h,
+            headers=base_headers(token),
             json={"keys": [{"journeyKey": journey_key}], "passengers": {"types": [{"type": "ADT", "count": 1}]}},
             timeout=20,
         )
-        r = requests.get(f"{BASE_DOTREZ}/v2/graph/bookingData_bundlesAvailability_ssrsAvailability_seatMaps", headers=h, timeout=25)
+        r = requests.get(
+            f"{BASE_DOTREZ}/v2/graph/bookingData_bundlesAvailability_ssrsAvailability_seatMaps",
+            headers=base_headers(token),
+            timeout=25,
+        )
         if r.status_code != 200:
             return None
 
@@ -222,7 +196,7 @@ def get_formatted_sheet():
 
 def main():
     now_utc = datetime.now(timezone.utc)
-    auth_header = get_working_auth_header()
+    token = get_dotrez_token()
     sheet = get_formatted_sheet()
 
     first_raw_logged = False
@@ -231,14 +205,14 @@ def main():
         route = f"{origin}-{dest}"
         for offset in range(0, DAYS_AHEAD + 1):
             fdate = (now_utc + timedelta(days=offset)).strftime("%Y-%m-%d")
-            avail = search_availability(auth_header, origin, dest, fdate)
+            avail = search_availability(token, origin, dest, fdate)
             if not avail:
                 continue
 
             flights = extract_flights(avail)
             if not flights and not first_raw_logged:
-                print(f"[DEBUG] Risposta 200 OK per {route} {fdate} ma 0 campi 'sold' trovati. Anteprima JSON:")
-                print(json.dumps(avail)[:1200])
+                print(f"[DEBUG] 200 OK per {route} {fdate} ma 0 campi 'sold' trovati. Anteprima JSON:")
+                print(json.dumps(avail)[:1500])
                 first_raw_logged = True
                 continue
 
@@ -249,7 +223,7 @@ def main():
 
                 checked = ""
                 if is_in_t3h_window(fl["std"]):
-                    chk = get_checked_in_from_seatmap(auth_header, fl["journey_key"])
+                    chk = get_checked_in_from_seatmap(token, fl["journey_key"])
                     if chk is not None:
                         checked = chk
 
