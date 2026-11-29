@@ -1,7 +1,9 @@
 import os
 import json
 import requests
-from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, date, timedelta
+from zoneinfo import ZoneInfo
 import gspread
 from google.oauth2.service_account import Credentials
 
@@ -20,8 +22,9 @@ ROUTES = [
     ("QSR", "TRN"),
     ("TRN", "QSR"),
 ]
-DAYS_AHEAD = 7
+WINTER_END = date(2027, 3, 27)
 SHEET_NAME = "Monitoraggio_Aeroitalia_QSR"
+ROME_TZ = ZoneInfo("Europe/Rome")
 
 
 def base_headers(token=None):
@@ -45,7 +48,6 @@ def get_dotrez_token():
             d = r.json()
             tok = d.get("data", {}).get("token") or d.get("token")
             if tok:
-                print(f"[OK] Token DotRez ottenuto via {path}")
                 return tok
 
     r_anon = requests.post(ANON_TOKEN_URL, headers=base_headers(), json={}, timeout=20)
@@ -69,19 +71,21 @@ def search_availability(token, origin, dest, flight_date):
         "codes": {"currencyCode": "EUR"},
         "taxesAndFees": 2,
     }
-    r = requests.post(url, headers=base_headers(token), json=payload, timeout=25)
-    if r.status_code != 200:
-        return None
-    return r.json()
+    try:
+        r = requests.post(url, headers=base_headers(token), json=payload, timeout=20)
+        if r.status_code == 200:
+            return r.json()
+    except Exception:
+        pass
+    return None
 
 
-def extract_flights(avail_json):
+def extract_flights(avail_json, route, fdate):
     found = []
 
     def walk(node, ctx):
         if isinstance(node, dict):
             new_ctx = dict(ctx)
-
             if node.get("journeyKey"):
                 new_ctx["journey_key"] = node["journeyKey"]
 
@@ -100,6 +104,8 @@ def extract_flights(avail_json):
 
             if "sold" in node and any(k in node for k in ("capacity", "lid", "available")):
                 found.append({
+                    "route": route,
+                    "fdate": fdate,
                     "flight_number": new_ctx.get("flight_number", "XZ"),
                     "std": new_ctx.get("std", ""),
                     "capacity": int(node.get("capacity") or node.get("lid") or 189),
@@ -118,35 +124,37 @@ def extract_flights(avail_json):
     return found
 
 
-def is_in_t3h_window(std_str):
+def minutes_to_departure(std_str, now_rome):
+    """Calcola i minuti mancanti alla partenza usando l'ora locale italiana."""
     if not std_str:
-        return False
+        return None
     try:
-        std_dt = datetime.fromisoformat(std_str.replace("Z", "+00:00"))
-        if std_dt.tzinfo is None:
-            std_dt = std_dt.replace(tzinfo=timezone.utc)
-        delta_min = (std_dt - datetime.now(timezone.utc)).total_seconds() / 60
-        return 150 <= delta_min <= 225
+        clean = std_str.replace("Z", "")
+        std_dt = datetime.fromisoformat(clean).replace(tzinfo=ROME_TZ)
+        return (std_dt - now_rome).total_seconds() / 60
     except Exception:
-        return False
+        return None
 
 
-def get_checked_in_from_seatmap(token, journey_key):
+def get_checked_in_from_seatmap(journey_key):
+    """Crea una sessione pulita, seleziona il volo e conta i posti occupati/checked-in."""
     if not journey_key:
         return None
     try:
-        requests.post(
+        tok = get_dotrez_token()
+        r_sell = requests.post(
             f"{BASE_DOTREZ}/v2/graph/sellTrip",
-            headers=base_headers(token),
+            headers=base_headers(tok),
             json={"keys": [{"journeyKey": journey_key}], "passengers": {"types": [{"type": "ADT", "count": 1}]}},
             timeout=20,
         )
-        r = requests.get(
+        r_sm = requests.get(
             f"{BASE_DOTREZ}/v2/graph/bookingData_bundlesAvailability_ssrsAvailability_seatMaps",
-            headers=base_headers(token),
+            headers=base_headers(tok),
             timeout=25,
         )
-        if r.status_code != 200:
+        if r_sm.status_code != 200:
+            print(f"[DEBUG seatmap] sellTrip={r_sell.status_code} | seatMaps={r_sm.status_code}")
             return None
 
         counts = {"checked_in": 0, "assigned": 0, "open": 0}
@@ -168,129 +176,159 @@ def get_checked_in_from_seatmap(token, journey_key):
                 for item in node:
                     walk(item)
 
-        walk(r.json())
+        walk(r_sm.json())
+        print(f"[DEBUG seatmap] open={counts['open']} assigned={counts['assigned']} checked_in={counts['checked_in']}")
         return counts["checked_in"] or counts["assigned"]
     except Exception as e:
         print(f"[WARN] Errore seatmap: {e}")
         return None
 
 
-def get_sheet_and_client():
-    creds_json = json.loads(os.environ["GOOGLE_CREDENTIALS_JSON"])
-    scopes = [
-        "https://www.googleapis.com/auth/spreadsheets",
-        "https://www.googleapis.com/auth/drive",
-    ]
-    creds = Credentials.from_service_account_info(creds_json, scopes=scopes)
-    spreadsheet = gspread.authorize(creds).open(SHEET_NAME)
-    sheet = spreadsheet.sheet1
+def get_or_create_tab(spreadsheet, title, headers):
+    try:
+        ws = spreadsheet.worksheet(title)
+    except gspread.WorksheetNotFound:
+        ws = spreadsheet.add_worksheet(title=title, rows=2000, cols=len(headers))
 
-    # Crea intestazione in A1:L1 se manca
-    col_a = sheet.col_values(1)
-    if not col_a:
-        headers = [[
-            "Timestamp_UTC",
-            "Tipo",
-            "Data_Volo",
-            "STD",
-            "Rotta",
-            "Volo",
-            "Capacity",
-            "Sold",
-            "Checked_In",
-            "LF_Sold_%",
-            "LF_Checkin_%",
-            "No_Show",
-        ]]
-        sheet.update("A1:L1", headers, value_input_option="USER_ENTERED")
-        sheet.format("A1:L1", {
+    if not ws.col_values(1):
+        end_col = chr(ord("A") + len(headers) - 1)
+        ws.update(f"A1:{end_col}1", [headers], value_input_option="USER_ENTERED")
+        ws.format(f"A1:{end_col}1", {
             "backgroundColor": {"red": 0.09, "green": 0.22, "blue": 0.42},
             "textFormat": {"foregroundColor": {"red": 1.0, "green": 1.0, "blue": 1.0}, "bold": True},
             "horizontalAlignment": "CENTER",
         })
-        sheet.freeze(rows=1)
-        sheet.set_basic_filter("A1:L1000")
+        ws.freeze(rows=1)
+        ws.set_basic_filter(f"A1:{end_col}2000")
+    return ws
 
-    return spreadsheet, sheet
+
+def write_rows_clean(spreadsheet, ws, rows):
+    if not rows:
+        return
+    num_cols = len(rows[0])
+    end_col = chr(ord("A") + num_cols - 1)
+    next_row = len(ws.col_values(1)) + 1
+    end_row = next_row + len(rows) - 1
+
+    if end_row > ws.row_count:
+        ws.add_rows(end_row - ws.row_count + 200)
+
+    cell_range = f"A{next_row}:{end_col}{end_row}"
+    ws.update(cell_range, rows, value_input_option="USER_ENTERED")
+    ws.format(cell_range, {"horizontalAlignment": "CENTER"})
+    spreadsheet.batch_update({
+        "requests": [{
+            "autoResizeDimensions": {
+                "dimensions": {
+                    "sheetId": ws.id,
+                    "dimension": "COLUMNS",
+                    "startIndex": 0,
+                    "endIndex": num_cols,
+                }
+            }
+        }]
+    })
 
 
 def main():
-    now_utc = datetime.now(timezone.utc)
+    now_rome = datetime.now(ROME_TZ)
+    is_manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    is_morning_run = now_rome.hour == 8  # 08:00 ora italiana
+
+    creds_json = json.loads(os.environ["GOOGLE_CREDENTIALS_JSON"])
+    scopes = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
+    spreadsheet = gspread.authorize(Credentials.from_service_account_info(creds_json, scopes=scopes)).open(SHEET_NAME)
+
+    ws_sold = get_or_create_tab(spreadsheet, "Winter_Sold", [
+        "Rilevazione_IT", "Data_Volo", "STD", "Rotta", "Volo", "Capacity", "Sold", "LF_Sold_%"
+    ])
+    ws_chk = get_or_create_tab(spreadsheet, "Checkin_T3H", [
+        "Rilevazione_IT", "Data_Volo", "STD", "Rotta", "Volo", "Capacity", "Sold", "Checked_In", "LF_Sold_%", "LF_Checkin_%", "No_Show"
+    ])
+
     token = get_dotrez_token()
-    spreadsheet, sheet = get_sheet_and_client()
+    today = now_rome.date()
+    ts_str = now_rome.strftime("%Y-%m-%d %H:%M")
 
-    rows_to_write = []
+    # 1) CONTROLLO CHECK-IN T-3h (gira SEMPRE ogni ora su oggi e domani)
+    existing_chk = ws_chk.get_all_values()[1:]
+    already_logged_chk = {(r[1], r[3], r[4]) for r in existing_chk if len(r) >= 5}
 
-    for origin, dest in ROUTES:
-        route = f"{origin}-{dest}"
-        for offset in range(0, DAYS_AHEAD + 1):
-            fdate = (now_utc + timedelta(days=offset)).strftime("%Y-%m-%d")
+    chk_rows = []
+    tested_seatmap = False
+
+    for offset in (0, 1):
+        fdate = (today + timedelta(days=offset)).strftime("%Y-%m-%d")
+        for origin, dest in ROUTES:
+            route = f"{origin}-{dest}"
             avail = search_availability(token, origin, dest, fdate)
             if not avail:
                 continue
-
-            for fl in extract_flights(avail):
-                cap = fl["capacity"]
-                sold = fl["sold"]
-                lf_sold = round((sold / cap) * 100, 1) if cap else 0
-
-                checked = ""
-                if is_in_t3h_window(fl["std"]):
-                    chk = get_checked_in_from_seatmap(token, fl["journey_key"])
-                    if chk is not None:
-                        checked = chk
-
-                lf_chk = round((checked / cap) * 100, 1) if isinstance(checked, int) and cap else ""
-                no_show = (sold - checked) if isinstance(checked, int) else ""
-                tipo = "T3H_CHECKIN" if isinstance(checked, int) else "DAILY_SOLD"
+            for fl in extract_flights(avail, route, fdate):
+                mins = minutes_to_departure(fl["std"], now_rome)
                 std_clean = fl["std"][11:16] if len(fl["std"]) >= 16 else fl["std"]
 
-                row = [
-                    now_utc.strftime("%Y-%m-%d %H:%M"),
-                    tipo,
-                    fdate,
-                    std_clean,
-                    route,
-                    fl["flight_number"],
-                    cap,
-                    sold,
-                    checked,
-                    lf_sold,
-                    lf_chk,
-                    no_show,
-                ]
-                print(f"[{tipo}] {route} {fdate} {std_clean} ({fl['flight_number']}) | Sold: {sold}/{cap} ({lf_sold}%) | Chk: {checked}")
-                rows_to_write.append(row)
+                # Test rapido su 1 volo di domani se avviato manualmente
+                if is_manual and not tested_seatmap and offset == 1:
+                    print(f"[TEST SEATMAP DOMANI] {route} {fdate} {std_clean} ({fl['flight_number']})")
+                    get_checked_in_from_seatmap(fl["journey_key"])
+                    tested_seatmap = True
 
-    if rows_to_write:
-        # Calcola la prima riga vuota in colonna A e scrive con coordinate fisse (zero scalette!)
-        next_row = len(sheet.col_values(1)) + 1
-        end_row = next_row + len(rows_to_write) - 1
-        cell_range = f"A{next_row}:L{end_row}"
+                # Finestra T-3h: tra 150 e 225 minuti prima della partenza
+                key = (fdate, route, fl["flight_number"])
+                if mins is not None and 150 <= mins <= 225 and key not in already_logged_chk:
+                    checked = get_checked_in_from_seatmap(fl["journey_key"])
+                    if checked is not None:
+                        cap, sold = fl["capacity"], fl["sold"]
+                        lf_sold = round((sold / cap) * 100, 1) if cap else 0
+                        lf_chk = round((checked / cap) * 100, 1) if cap else 0
+                        chk_rows.append([
+                            ts_str, fdate, std_clean, route, fl["flight_number"],
+                            cap, sold, checked, lf_sold, lf_chk, sold - checked
+                        ])
+                        already_logged_chk.add(key)
 
-        # Espande il foglio se serve
-        if end_row > sheet.row_count:
-            sheet.add_rows(end_row - sheet.row_count + 50)
+    if chk_rows:
+        write_rows_clean(spreadsheet, ws_chk, chk_rows)
+        print(f"[OK] Salvati {len(chk_rows)} rilevamenti T-3h in Checkin_T3H.")
 
-        sheet.update(cell_range, rows_to_write, value_input_option="USER_ENTERED")
+    # 2) SCANSIONE COMPLETA WINTER FINO AL 27/03/2027 (solo alle 08:00 IT o avvio manuale)
+    if is_morning_run or is_manual:
+        total_days = (WINTER_END - today).days + 1
+        tasks = [
+            (origin, dest, (today + timedelta(days=d)).strftime("%Y-%m-%d"))
+            for d in range(total_days)
+            for (origin, dest) in ROUTES
+        ]
+        print(f"Avvio scansione Winter ({total_days} giorni, {len(tasks)} chiamate parallele)...")
 
-        # Centra tutte le celle appena scritte
-        sheet.format(cell_range, {"horizontalAlignment": "CENTER"})
+        all_flights = []
+        with ThreadPoolExecutor(max_workers=10) as ex:
+            futures = {
+                ex.submit(search_availability, token, o, d, dt): (f"{o}-{d}", dt)
+                for (o, d, dt) in tasks
+            }
+            for fut in as_completed(futures):
+                route, fdate = futures[fut]
+                avail = fut.result()
+                if avail:
+                    all_flights.extend(extract_flights(avail, route, fdate))
 
-        # Allarga automaticamente le colonne A-L
-        spreadsheet.batch_update({
-            "requests": [{
-                "autoResizeDimensions": {
-                    "dimensions": {
-                        "sheetId": sheet.id,
-                        "dimension": "COLUMNS",
-                        "startIndex": 0,
-                        "endIndex": 12,
-                    }
-                }
-            }]
-        })
-        print(f"[OK] Scritte e impaginate {len(rows_to_write)} righe in {cell_range}.")
+        # Ordina per data volo, rotta e orario
+        all_flights.sort(key=lambda x: (x["fdate"], x["route"], x["std"]))
+
+        sold_rows = []
+        for fl in all_flights:
+            cap, sold = fl["capacity"], fl["sold"]
+            lf_sold = round((sold / cap) * 100, 1) if cap else 0
+            std_clean = fl["std"][11:16] if len(fl["std"]) >= 16 else fl["std"]
+            sold_rows.append([
+                ts_str, fl["fdate"], std_clean, fl["route"], fl["flight_number"], cap, sold, lf_sold
+            ])
+
+        write_rows_clean(spreadsheet, ws_sold, sold_rows)
+        print(f"[OK] Salvati {len(sold_rows)} voli Winter in Winter_Sold fino al {WINTER_END}.")
 
 
 if __name__ == "__main__":
