@@ -1,0 +1,30 @@
+name: Monitoraggio Ryanair QSR
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Ogni 2 ore dalle 05:00 alle 19:00 UTC (06:00 - 20:00 ora italiana invernale)
+    - cron: "0 5,7,9,11,13,15,17,19 * * *"
+
+jobs:
+  monitor-ryr:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies & Chromium
+        run: |
+          pip install playwright gspread google-auth
+          playwright install chromium
+
+      - name: Run monitor_ryr_qsr.py
+        env:
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+        run: python -u monitor_ryr_qsr.py
