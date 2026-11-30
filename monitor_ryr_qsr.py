@@ -3,16 +3,18 @@ import os
 import re
 import sys
 import traceback
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import gspread
+import requests
 from google.oauth2.service_account import Credentials
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 
 ROME_TZ = ZoneInfo("Europe/Rome")
 SHEET_NAME = "Monitoraggio_Aeroitalia_QSR"
 TAB_NAME = "Ryanair_Voli"
+WINTER_END = date(2027, 3, 27)
 
 RYR_ROUTES = [
     ("QSR", "BGY"),
@@ -33,6 +35,48 @@ def log(msg):
     print(msg, flush=True)
 
 
+def get_operating_dates(origin, dest, start_date, end_date):
+    """Recupera i giorni effettivi di volo dal timetable Ryanair per evitare aperture inutili."""
+    dates = set()
+    cur = date(start_date.year, start_date.month, 1)
+    headers = {
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36",
+        "accept": "application/json",
+    }
+
+    while cur <= end_date:
+        url = (
+            f"https://www.ryanair.com/api/timtbl/3/schedules/"
+            f"{origin}/{dest}/years/{cur.year}/months/{cur.month}"
+        )
+        try:
+            r = requests.get(url, headers=headers, timeout=15)
+            if r.status_code == 200:
+                data = r.json()
+                for d_item in data.get("days") or []:
+                    day_num = d_item.get("day")
+                    if day_num and (d_item.get("flights") or []):
+                        d_obj = date(cur.year, cur.month, int(day_num))
+                        if start_date <= d_obj <= end_date:
+                            dates.add(d_obj.strftime("%Y-%m-%d"))
+        except Exception as e:
+            log(f"[WARN] Timetable {origin}-{dest} {cur.year}-{cur.month:02d}: {e}")
+
+        # Passa al mese successivo
+        if cur.month == 12:
+            cur = date(cur.year + 1, 1, 1)
+        else:
+            cur = date(cur.year, cur.month + 1, 1)
+
+    if dates:
+        return sorted(dates)
+
+    # Fallback se il timetable non risponde: controlla tutti i giorni nel range
+    log(f"[WARN] Timetable vuoto per {origin}-{dest}, uso fallback giornaliero.")
+    total_days = (end_date - start_date).days + 1
+    return [(start_date + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(total_days)]
+
+
 def click_if_visible(page, selectors, step_label, timeout=3000):
     for sel in selectors:
         try:
@@ -40,7 +84,6 @@ def click_if_visible(page, selectors, step_label, timeout=3000):
             loc.wait_for(state="visible", timeout=timeout)
             loc.scroll_into_view_if_needed()
             loc.click()
-            log(f"[{step_label}] Cliccato: {sel}")
             return True
         except Exception:
             continue
@@ -117,7 +160,6 @@ def scrape_route(browser, origin, dest, date_out):
         f"&tpEndDate=&tpDiscount=0&tpPromoCode=&tpOriginIata={origin}&tpDestinationIata={dest}"
     )
 
-    log(f"[START] {route} per {date_out}")
     context = browser.new_context(
         locale="it-IT",
         timezone_id="Europe/Rome",
@@ -160,34 +202,29 @@ def scrape_route(browser, origin, dest, date_out):
                         unavail = s0.get("unavailableSeats")
                         if isinstance(unavail, list):
                             result["occupied"] = len(unavail)
-                            log(f"[{route}] JSON unavailableSeats={result['occupied']} | model={result['model']}")
         except Exception:
             pass
 
     page.on("response", on_response)
 
     try:
-        page.goto(url, wait_until="domcontentloaded", timeout=45000)
-        page.wait_for_timeout(4000)
+        page.goto(url, wait_until="domcontentloaded", timeout=40000)
+        page.wait_for_timeout(3000)
 
-        # 1. Cookie
         click_if_visible(
             page,
             ['button[data-ref="cookie.accept-all"]', 'button:has-text("Sì, accetto")'],
             f"{route} COOKIE",
-            timeout=3500,
+            timeout=2500,
         )
-        page.wait_for_timeout(1000)
 
-        # 2. Volo (se non c'è volo oggi o è già chiuso, esce pulito)
         flight_card = page.locator('flight-card-new, [data-e2e="flight-card--outbound"]').first
         try:
-            flight_card.wait_for(state="visible", timeout=15000)
+            flight_card.wait_for(state="visible", timeout=12000)
         except PWTimeout:
-            log(f"[SKIP] {route}: nessun volo prenotabile/aperto trovato per {date_out}.")
+            log(f"[SKIP] {route} {date_out}: nessun volo prenotabile.")
             return None
 
-        # Estrae orario STD dalla card del volo
         try:
             card_text = flight_card.inner_text()
             times = re.findall(r"\b([0-2]\d:[0-5]\d)\b", card_text)
@@ -197,54 +234,50 @@ def scrape_route(browser, origin, dest, date_out):
             pass
 
         flight_card.click()
-        page.wait_for_timeout(2000)
+        page.wait_for_timeout(1500)
 
-        # 3. Tariffa Basic
         click_if_visible(
             page,
             ['[data-e2e="fare-card--standard"] button', 'button:has-text("Basic")'],
             f"{route} FARE",
-            timeout=6000,
+            timeout=5000,
         )
-        page.wait_for_timeout(2000)
+        page.wait_for_timeout(1500)
+
         click_if_visible(
             page,
             ['button[data-e2e="value"]', 'button:has-text("Continua con Basic")'],
             f"{route} FARE-CONFIRM",
-            timeout=3500,
+            timeout=3000,
         )
-        page.wait_for_timeout(2000)
+        page.wait_for_timeout(1500)
 
-        # 4. Accedi più tardi
         click_if_visible(
             page,
             ['.login-touchpoint__login-later', 'button:has-text("Accedi più tardi")'],
             f"{route} GUEST",
-            timeout=6000,
+            timeout=5000,
         )
-        page.wait_for_timeout(2000)
+        page.wait_for_timeout(1500)
 
-        # 5. Passeggero fittizio
         title_dd = page.locator('pax-passenger button.dropdown__toggle, button.dropdown__toggle').first
         title_dd.scroll_into_view_if_needed()
-        title_dd.click(timeout=15000)
-        page.wait_for_timeout(500)
+        title_dd.click(timeout=12000)
+        page.wait_for_timeout(400)
         page.locator('ry-dropdown-item:has-text("Sig.")').first.click()
         page.locator('input[id*="name"]').nth(0).fill("Mario")
         page.locator('input[id*="surname"]').nth(0).fill("Rossi")
-        page.wait_for_timeout(1000)
+        page.wait_for_timeout(800)
 
-        # 6. Continua su /seats
         click_if_visible(
             page,
             ['button.continue-flow__button', 'button:has-text("Continua")'],
             f"{route} CONTINUE",
-            timeout=8000,
+            timeout=7000,
         )
         page.wait_for_url(re.compile(r".*/seats.*"), timeout=25000)
-        page.wait_for_timeout(5000)
+        page.wait_for_timeout(4000)
 
-        # 7. Controprova DOM
         dom_stats = page.evaluate("""() => {
             const all = Array.from(document.querySelectorAll('[id^="seat-"]'));
             const buttons = all.filter(el => el.tagName === 'BUTTON');
@@ -267,8 +300,7 @@ def scrape_route(browser, origin, dest, date_out):
         return result
 
     except Exception as e:
-        log(f"[ERRORE] {route}: {e}")
-        traceback.print_exc(file=sys.stdout)
+        log(f"[ERRORE] {route} {date_out}: {e}")
         return None
     finally:
         context.close()
@@ -276,10 +308,14 @@ def scrape_route(browser, origin, dest, date_out):
 
 def main():
     now_rome = datetime.now(ROME_TZ)
-    today_str = now_rome.strftime("%Y-%m-%d")
+    today = now_rome.date()
     ts_str = now_rome.strftime("%Y-%m-%d %H:%M")
 
-    log(f"[START] Monitoraggio Ryanair QSR ({ts_str})")
+    is_manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    do_full_winter = is_manual or (now_rome.hour == 6 and now_rome.minute < 30)
+    end_date = WINTER_END if do_full_winter else today
+
+    log(f"[START] Monitoraggio Ryanair QSR ({'WINTER COMPLETA' if do_full_winter else 'OGGI'}) - {ts_str}")
 
     creds_json = json.loads(os.environ["GOOGLE_CREDENTIALS_JSON"])
     scopes = [
@@ -292,6 +328,13 @@ def main():
     ws = get_or_create_tab(spreadsheet, TAB_NAME, cols=10)
     db = load_existing_ryr(ws)
 
+    tasks = []
+    for origin, dest in RYR_ROUTES:
+        op_dates = get_operating_dates(origin, dest, today, end_date)
+        log(f"[CALENDARIO] {origin}-{dest}: {len(op_dates)} date da controllare")
+        for dt_str in op_dates:
+            tasks.append((origin, dest, dt_str))
+
     updated = 0
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -299,8 +342,8 @@ def main():
             args=["--disable-blink-features=AutomationControlled"],
         )
         try:
-            for origin, dest in RYR_ROUTES:
-                res = scrape_route(browser, origin, dest, today_str)
+            for idx, (origin, dest, dt_str) in enumerate(tasks, start=1):
+                res = scrape_route(browser, origin, dest, dt_str)
                 if not res:
                     continue
                 cap = res["capacity"]
@@ -322,12 +365,17 @@ def main():
                     ts_str,
                 ]
                 updated += 1
+
+                # Salvataggio progressivo ogni 10 voli trovati
+                if updated % 10 == 0:
+                    write_ryr_tab(spreadsheet, ws, db)
+                    log(f"[SAVE] Salvataggio intermedio ({updated} voli aggiornati, {idx}/{len(tasks)} controllati)")
         finally:
             browser.close()
 
     if updated > 0:
         write_ryr_tab(spreadsheet, ws, db)
-        log(f"[OK] Salvati {updated} voli su '{TAB_NAME}' (totale storico: {len(db)} righe).")
+        log(f"[OK] Completato: salvati {updated} voli su '{TAB_NAME}' (totale in foglio: {len(db)}).")
     else:
         log("[INFO] Nessun volo Ryanair aperto/aggiornato in questo giro.")
 
