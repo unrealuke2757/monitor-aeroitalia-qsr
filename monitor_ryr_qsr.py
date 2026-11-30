@@ -62,7 +62,6 @@ def get_operating_dates(origin, dest, start_date, end_date):
         except Exception as e:
             log(f"[WARN] Timetable {origin}-{dest} {cur.year}-{cur.month:02d}: {e}")
 
-        # Passa al mese successivo
         if cur.month == 12:
             cur = date(cur.year + 1, 1, 1)
         else:
@@ -71,13 +70,12 @@ def get_operating_dates(origin, dest, start_date, end_date):
     if dates:
         return sorted(dates)
 
-    # Fallback se il timetable non risponde: controlla tutti i giorni nel range
     log(f"[WARN] Timetable vuoto per {origin}-{dest}, uso fallback giornaliero.")
     total_days = (end_date - start_date).days + 1
     return [(start_date + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(total_days)]
 
 
-def click_if_visible(page, selectors, step_label, timeout=3000):
+def click_if_visible(page, selectors, timeout=3000):
     for sel in selectors:
         try:
             loc = page.locator(sel).first
@@ -214,7 +212,6 @@ def scrape_route(browser, origin, dest, date_out):
         click_if_visible(
             page,
             ['button[data-ref="cookie.accept-all"]', 'button:has-text("Sì, accetto")'],
-            f"{route} COOKIE",
             timeout=2500,
         )
 
@@ -222,7 +219,7 @@ def scrape_route(browser, origin, dest, date_out):
         try:
             flight_card.wait_for(state="visible", timeout=12000)
         except PWTimeout:
-            log(f"[SKIP] {route} {date_out}: nessun volo prenotabile.")
+            log(f"[SKIP] {route} {date_out}: nessun volo prenotabile/aperto.")
             return None
 
         try:
@@ -239,7 +236,6 @@ def scrape_route(browser, origin, dest, date_out):
         click_if_visible(
             page,
             ['[data-e2e="fare-card--standard"] button', 'button:has-text("Basic")'],
-            f"{route} FARE",
             timeout=5000,
         )
         page.wait_for_timeout(1500)
@@ -247,7 +243,6 @@ def scrape_route(browser, origin, dest, date_out):
         click_if_visible(
             page,
             ['button[data-e2e="value"]', 'button:has-text("Continua con Basic")'],
-            f"{route} FARE-CONFIRM",
             timeout=3000,
         )
         page.wait_for_timeout(1500)
@@ -255,7 +250,6 @@ def scrape_route(browser, origin, dest, date_out):
         click_if_visible(
             page,
             ['.login-touchpoint__login-later', 'button:has-text("Accedi più tardi")'],
-            f"{route} GUEST",
             timeout=5000,
         )
         page.wait_for_timeout(1500)
@@ -272,7 +266,6 @@ def scrape_route(browser, origin, dest, date_out):
         click_if_visible(
             page,
             ['button.continue-flow__button', 'button:has-text("Continua")'],
-            f"{route} CONTINUE",
             timeout=7000,
         )
         page.wait_for_url(re.compile(r".*/seats.*"), timeout=25000)
@@ -328,12 +321,19 @@ def main():
     ws = get_or_create_tab(spreadsheet, TAB_NAME, cols=10)
     db = load_existing_ryr(ws)
 
-    tasks = []
+    # Costruisce la coda alternando QSR-BGY e BGY-QSR giorno per giorno
+    tasks_by_date = {}
     for origin, dest in RYR_ROUTES:
         op_dates = get_operating_dates(origin, dest, today, end_date)
-        log(f"[CALENDARIO] {origin}-{dest}: {len(op_dates)} date da controllare")
+        log(f"[CALENDARIO] {origin}-{dest}: {len(op_dates)} date -> prime 5: {op_dates[:5]}")
         for dt_str in op_dates:
-            tasks.append((origin, dest, dt_str))
+            tasks_by_date.setdefault(dt_str, []).append((origin, dest, dt_str))
+
+    tasks = []
+    for dt_str in sorted(tasks_by_date.keys()):
+        tasks.extend(tasks_by_date[dt_str])
+
+    log(f"[INFO] Totale controlli pianificati: {len(tasks)}")
 
     updated = 0
     with sync_playwright() as p:
@@ -366,8 +366,8 @@ def main():
                 ]
                 updated += 1
 
-                # Salvataggio progressivo ogni 10 voli trovati
-                if updated % 10 == 0:
+                # Salvataggio progressivo ogni 6 voli trovati
+                if updated % 6 == 0:
                     write_ryr_tab(spreadsheet, ws, db)
                     log(f"[SAVE] Salvataggio intermedio ({updated} voli aggiornati, {idx}/{len(tasks)} controllati)")
         finally:
