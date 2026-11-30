@@ -8,19 +8,18 @@ from zoneinfo import ZoneInfo
 
 import gspread
 import requests
+from requests.adapters import HTTPAdapter
 from google.oauth2.service_account import Credentials
 
 SUB_KEY = "67d318c9d50e453f93860a7600bcb910"
 BASE_DOTREZ = "https://aeroitalia-gateway.azure-api.net/dotrezprod/api"
 ANON_TOKEN_URL = "https://aeroitalia-gateway.azure-api.net/mobileappprod-api/api/user/v1/website/anonymousToken"
 
-ROUTES = [
-    ("QSR", "LIN"), ("LIN", "QSR"),
-    ("QSR", "MXP"), ("MXP", "QSR"),
-    ("QSR", "GOA"), ("GOA", "QSR"),
-    ("QSR", "TRS"), ("TRS", "QSR"),
-    ("QSR", "TRN"), ("TRN", "QSR"),
+DESTINATIONS = [
+    "LIN", "MXP", "GOA", "TRS", "TRN",
+    "OTP", "PMI", "JMK", "IBZ", "JTR", "NCE", "MRS", "OLB",
 ]
+ROUTES = [(o, d) for dest in DESTINATIONS for (o, d) in (("QSR", dest), (dest, "QSR"))]
 
 SUMMER_START = date(2027, 3, 28)
 SUMMER_END = date(2027, 10, 30)
@@ -47,6 +46,14 @@ def base_headers(token=None):
     return h
 
 
+def build_session(token=None):
+    s = requests.Session()
+    adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20)
+    s.mount("https://", adapter)
+    s.headers.update(base_headers(token))
+    return s
+
+
 def get_dotrez_token():
     for path in ("/nsk/v1/token", "/nsk/v2/token"):
         r = requests.post(f"{BASE_DOTREZ}{path}", headers=base_headers(), json={}, timeout=20)
@@ -67,7 +74,7 @@ def get_dotrez_token():
     raise RuntimeError("Nessun token DotRez valido ottenuto.")
 
 
-def search_availability(token, origin, dest, flight_date):
+def search_availability(session, origin, dest, flight_date):
     url = f"{BASE_DOTREZ}/nsk/v4/availability/search/simple"
     payload = {
         "origin": origin,
@@ -78,7 +85,7 @@ def search_availability(token, origin, dest, flight_date):
         "taxesAndFees": 2,
     }
     try:
-        r = requests.post(url, headers=base_headers(token), json=payload, timeout=20)
+        r = session.post(url, json=payload, timeout=20)
         if r.status_code == 200:
             return r.json()
     except Exception:
@@ -143,9 +150,11 @@ def get_or_create_tab(spreadsheet, title, cols=9):
 def main():
     now_rome = datetime.now(ROME_TZ)
     ts_str = now_rome.strftime("%Y-%m-%d %H:%M")
-    log(f"[START] Controllo Summer 2027 Aeroitalia QSR ({SUMMER_START} -> {SUMMER_END})")
+    log(f"[START] Controllo Summer 2027 Aeroitalia QSR ({len(ROUTES)} tratte | {SUMMER_START} -> {SUMMER_END})")
 
     token = get_dotrez_token()
+    session = build_session(token)
+
     total_days = (SUMMER_END - SUMMER_START).days + 1
     tasks = [
         (o, d, (SUMMER_START + timedelta(days=i)).strftime("%Y-%m-%d"))
@@ -155,9 +164,9 @@ def main():
     log(f"[INFO] Invio {len(tasks)} chiamate availability...")
 
     unique_flights = {}
-    with ThreadPoolExecutor(max_workers=12) as ex:
+    with ThreadPoolExecutor(max_workers=16) as ex:
         futures = {
-            ex.submit(search_availability, token, o, d, dt): (f"{o}-{d}", dt)
+            ex.submit(search_availability, session, o, d, dt): (f"{o}-{d}", dt)
             for (o, d, dt) in tasks
         }
         for fut in as_completed(futures):
