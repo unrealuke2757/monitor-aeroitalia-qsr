@@ -110,63 +110,108 @@ def get_token():
     raise RuntimeError("Token DotRez non ottenuto.")
 
 
-def walk_resources(node, seen_stations, seen_markets):
-    if isinstance(node, dict):
-        cc = str(node.get("countryCode") or "").upper()
-        code = (
-            node.get("stationCode")
-            or node.get("code")
-            or node.get("origin")
+def load_station_names(token):
+    """Carica i nomi degli aeroporti senza stamparli tutti."""
+    names = {}
+    try:
+        r = requests.get(
+            f"{BASE_DOTREZ}/nsk/v1/resources/stations",
+            headers=base_headers(token),
+            timeout=15,
         )
-        dest = node.get("destination")
-        name = node.get("shortName") or node.get("name") or ""
+        if r.status_code == 200:
+            payload = r.json()
+            data = (
+                payload.get("data")
+                if isinstance(payload, dict)
+                else payload
+            )
+            if isinstance(data, list):
+                for item in data:
+                    if not isinstance(item, dict):
+                        continue
+                    code = item.get("stationCode") or item.get("code")
+                    nm = item.get("shortName") or item.get("name") or ""
+                    if code:
+                        names[code] = nm
+    except Exception:
+        pass
+    return names
 
-        if dest and code:
-            pair = (code, dest)
-            if pair not in seen_markets:
-                if code not in IT_AIRPORTS or dest not in IT_AIRPORTS:
-                    seen_markets.add(pair)
-                    log(f"   [MARKET] {code} -> {dest}")
-        elif code and isinstance(code, str) and len(code) == 3:
-            is_foreign = (cc and cc != "IT") or (code not in IT_AIRPORTS)
-            if is_foreign and code not in seen_stations:
-                seen_stations.add(code)
-                log(f"   [STATION ESTERA] {code} ({cc or '??'}) - {name}")
 
-        for v in node.values():
-            walk_resources(v, seen_stations, seen_markets)
+def extract_markets_from_json(node, markets_set):
+    if isinstance(node, dict):
+        o = (
+            node.get("origin")
+            or node.get("originStationCode")
+            or node.get("departureStation")
+        )
+        d = (
+            node.get("destination")
+            or node.get("destinationStationCode")
+            or node.get("arrivalStation")
+        )
+        if (
+            isinstance(o, str)
+            and isinstance(d, str)
+            and len(o) == 3
+            and len(d) == 3
+        ):
+            markets_set.add((o.upper(), d.upper()))
+
+        for k, v in node.items():
+            if (
+                isinstance(k, str)
+                and len(k) == 3
+                and k.isalpha()
+                and isinstance(v, list)
+            ):
+                for dest in v:
+                    if (
+                        isinstance(dest, str)
+                        and len(dest) == 3
+                        and dest.isalpha()
+                    ):
+                        markets_set.add((k.upper(), dest.upper()))
+            else:
+                extract_markets_from_json(v, markets_set)
     elif isinstance(node, list):
         for item in node:
-            walk_resources(item, seen_stations, seen_markets)
+            extract_markets_from_json(item, markets_set)
 
 
-def inspect_resources(token):
-    log("=== 1. TABELLE STATIONS / MARKETS DOTREZ ===")
-    endpoints = [
-        "/nsk/v1/resources/stations",
-        "/nsk/v2/resources/stations",
-        "/nsk/v1/resources/markets",
-        "/nsk/v2/resources/markets",
-    ]
-    seen_stations = set()
-    seen_markets = set()
+def inspect_markets(token, station_names):
+    log("=== 1. MERCATI INTERNAZIONALI IN /nsk/v2/resources/markets ===")
+    intl_markets = set()
+    try:
+        r = requests.get(
+            f"{BASE_DOTREZ}/nsk/v2/resources/markets",
+            headers=base_headers(token),
+            timeout=15,
+        )
+        log(f"[RES] /nsk/v2/resources/markets -> HTTP {r.status_code}")
+        if r.status_code == 200:
+            raw = r.json()
+            all_markets = set()
+            extract_markets_from_json(raw, all_markets)
+            log(f"Totale coppie estratte dal JSON: {len(all_markets)}")
+            if not all_markets:
+                log(f"[DEBUG SAMPLE] {str(raw)[:500]}")
+            for o, d in sorted(all_markets):
+                if o not in IT_AIRPORTS or d not in IT_AIRPORTS:
+                    intl_markets.add((o, d))
+                    nm_o = station_names.get(o, "")
+                    nm_d = station_names.get(d, "")
+                    log(f"   [MARKET DB] {o} ({nm_o}) -> {d} ({nm_d})")
+    except Exception as e:
+        log(f"[WARN] markets: {e}")
 
-    for ep in endpoints:
-        try:
-            r = requests.get(
-                f"{BASE_DOTREZ}{ep}",
-                headers=base_headers(token),
-                timeout=15,
-            )
-            log(f"[RES] {ep} -> HTTP {r.status_code}")
-            if r.status_code == 200:
-                walk_resources(r.json(), seen_stations, seen_markets)
-        except Exception as e:
-            log(f"[WARN] {ep}: {e}")
+    if not intl_markets:
+        log("   Nessun mercato estero trovato nella tabella markets.")
+    return intl_markets
 
 
 def extract_active_lowfare_dates(lowfare_json):
-    """Estrae solo le date che hanno effettivamente voli/tariffe."""
     dates = set()
 
     def walk(node):
@@ -302,13 +347,17 @@ def main():
     token = get_token()
     log(f"[OK] Token ottenuto. Summer: {START_STR} -> {END_STR}\n")
 
-    inspect_resources(token)
+    station_names = load_station_names(token)
+    db_markets = inspect_markets(token, station_names)
 
     candidates = list(dict.fromkeys(INTL_CANDIDATES))
-    pairs = [(b, c) for b in XZ_BASES for c in candidates if b != c]
+    pairs_set = {(b, c) for b in XZ_BASES for c in candidates if b != c}
+    for o, d in db_markets:
+        if o in IT_AIRPORTS:
+            pairs_set.add((o, d))
 
+    pairs = sorted(pairs_set)
     log(f"\n=== 2. LOWFARE SUMMER ({len(pairs)} coppie PRG/ES/GR/RO) ===")
-    valid_stations = set()
     routes_with_flights = {}
 
     with ThreadPoolExecutor(max_workers=20) as ex:
@@ -317,22 +366,15 @@ def main():
         ]
         for fut in as_completed(futures):
             o, d, status, active_dates = fut.result()
-            if status == 200:
-                valid_stations.add(d)
-                if active_dates:
-                    routes_with_flights[(o, d)] = active_dates
-                    log(
-                        f"   [VOLI TROVATI] {o}-{d} -> "
-                        f"{len(active_dates)} date attive"
-                    )
-
-    log(
-        f"\nScali esteri censiti come validi in Navitaire "
-        f"(anche con 0 voli): {sorted(valid_stations)}"
-    )
+            if status == 200 and active_dates:
+                routes_with_flights[(o, d)] = active_dates
+                log(
+                    f"   [VOLI TROVATI] {o}-{d} -> "
+                    f"{len(active_dates)} date attive"
+                )
 
     if not routes_with_flights:
-        log("\nNessun volo caricato su PRG, Spagna, Grecia o Romania.")
+        log("\nNessun volo ancora caricato su PRG, Spagna, Grecia o Romania.")
         return
 
     log("\n=== 3. DETTAGLIO VOLI CARICATI ===")
