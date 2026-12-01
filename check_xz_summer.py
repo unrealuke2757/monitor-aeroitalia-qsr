@@ -1,35 +1,72 @@
-import json
 import os
 import sys
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, timedelta
-from zoneinfo import ZoneInfo
-
-import gspread
+from datetime import date, timedelta
 import requests
-from requests.adapters import HTTPAdapter
-from google.oauth2.service_account import Credentials
 
 SUB_KEY = "67d318c9d50e453f93860a7600bcb910"
 BASE_DOTREZ = "https://aeroitalia-gateway.azure-api.net/dotrezprod/api"
-ANON_TOKEN_URL = "https://aeroitalia-gateway.azure-api.net/mobileappprod-api/api/user/v1/website/anonymousToken"
+ANON_TOKEN_URL = (
+    "https://aeroitalia-gateway.azure-api.net"
+    "/mobileappprod-api/api/user/v1/website/anonymousToken"
+)
 
-DESTINATIONS = [
-    "LIN", "MXP", "GOA", "TRS", "TRN",
-    "OTP", "PMI", "JMK", "IBZ", "JTR", "NCE", "MRS", "OLB",
+START_STR = os.environ.get("SUMMER_START", "2027-03-28").strip()
+END_STR = os.environ.get("SUMMER_END", "2027-10-30").strip()
+SUMMER_START = date.fromisoformat(START_STR)
+SUMMER_END = date.fromisoformat(END_STR)
+
+WEEKDAYS_IT = ["Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"]
+
+IT_AIRPORTS = {
+    "FCO", "CIA", "LIN", "MXP", "BGY", "CTA", "PMO",
+    "CAG", "OLB", "AHO", "QSR", "NAP", "TPS", "PNL",
+    "LMP", "CIY", "PEG", "AOI", "VCE", "TSF", "VRN",
+    "BLQ", "FLR", "PSA", "TRN", "GOA", "TRS", "BRI",
+    "BDS", "SUF", "REG", "CRV", "PSR", "RMI", "FRL",
+}
+
+XZ_BASES = [
+    "FCO", "LIN", "MXP", "BGY", "CTA", "PMO",
+    "CAG", "OLB", "QSR", "TPS", "PEG", "AOI",
+    "VCE", "BLQ", "NAP",
 ]
-ROUTES = [(o, d) for dest in DESTINATIONS for (o, d) in (("QSR", dest), (dest, "QSR"))]
 
-SUMMER_START = date(2027, 3, 28)
-SUMMER_END = date(2027, 10, 30)
-SHEET_NAME = "Monitoraggio_Aeroitalia_QSR"
-TAB_NAME = "Summer_2027_XZ"
-ROME_TZ = ZoneInfo("Europe/Rome")
+INTL_CANDIDATES = [
+    # --- PRAGA (1) ---
+    "PRG",
+
+    # --- SPAGNA (26) ---
+    "MAD", "BCN", "AGP", "VLC", "ALC", "SVQ", "BIO",
+    "PMI", "IBZ", "MAH",
+    "TFS", "TFN", "LPA", "ACE", "FUE", "SPC",
+    "GRO", "REU", "ZAZ", "SCQ", "OVD", "SDR",
+    "GRX", "LEI", "RMU", "XRY",
+
+    # --- GRECIA (22) ---
+    "ATH", "SKG", "HER", "CHQ", "RHO", "CFU",
+    "JMK", "JTR", "ZTH", "EFL", "KGS", "JSI",
+    "PVK", "KLX", "VOL", "GPA", "KVA", "AXD",
+    "SMI", "MJT", "JKH", "LXS",
+
+    # --- ROMANIA (15) ---
+    "OTP", "BBU", "BCM", "IAS", "CLJ", "TSR",
+    "SBZ", "CND", "CRA", "OMR", "SCV", "TGM",
+    "GHV", "BAY", "SUJ",
+]
 
 
 def log(msg):
     print(msg, flush=True)
+
+
+def all_summer_dates():
+    days = (SUMMER_END - SUMMER_START).days + 1
+    return [
+        (SUMMER_START + timedelta(days=i)).strftime("%Y-%m-%d")
+        for i in range(days)
+    ]
 
 
 def base_headers(token=None):
@@ -37,7 +74,11 @@ def base_headers(token=None):
         "ocp-apim-subscription-key": SUB_KEY,
         "content-type": "application/json",
         "accept": "*/*",
-        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36",
+        "user-agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
         "origin": "https://book.aeroitalia.com",
         "referer": "https://book.aeroitalia.com/",
     }
@@ -46,46 +87,141 @@ def base_headers(token=None):
     return h
 
 
-def build_session(token=None):
-    s = requests.Session()
-    adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20)
-    s.mount("https://", adapter)
-    s.headers.update(base_headers(token))
-    return s
-
-
-def get_dotrez_token():
+def get_token():
     for path in ("/nsk/v1/token", "/nsk/v2/token"):
-        r = requests.post(f"{BASE_DOTREZ}{path}", headers=base_headers(), json={}, timeout=20)
+        r = requests.post(
+            f"{BASE_DOTREZ}{path}",
+            headers=base_headers(),
+            json={},
+            timeout=20,
+        )
         if r.status_code in (200, 201):
             d = r.json()
             tok = d.get("data", {}).get("token") or d.get("token")
             if tok:
                 return tok
 
-    r_anon = requests.post(ANON_TOKEN_URL, headers=base_headers(), json={}, timeout=20)
+    r_anon = requests.post(
+        ANON_TOKEN_URL,
+        headers=base_headers(),
+        json={},
+        timeout=20,
+    )
     if r_anon.ok:
         d = r_anon.json()
         for k in ("dotrezToken", "nskToken", "accessToken", "token"):
-            val = d.get(k) or (d.get("data", {}).get(k) if isinstance(d.get("data"), dict) else None)
+            val = d.get(k) or (
+                d.get("data", {}).get(k)
+                if isinstance(d.get("data"), dict)
+                else None
+            )
             if val:
                 return val
+    raise RuntimeError("Token DotRez non ottenuto.")
 
-    raise RuntimeError("Nessun token DotRez valido ottenuto.")
+
+def parse_resource_item(item, seen_stations, seen_markets):
+    if not isinstance(item, dict):
+        return
+    cc = str(item.get("countryCode") or "").upper()
+    code = (
+        item.get("stationCode")
+        or item.get("code")
+        or item.get("origin")
+    )
+    dest = item.get("destination")
+    name = item.get("shortName") or item.get("name") or ""
+
+    if dest and code:
+        pair = (code, dest)
+        if pair not in seen_markets:
+            if code not in IT_AIRPORTS or dest not in IT_AIRPORTS:
+                seen_markets.add(pair)
+                log(f"      [MARKET] {code} -> {dest}")
+    elif code:
+        is_foreign = (cc and cc != "IT") or (code not in IT_AIRPORTS)
+        if is_foreign and code not in seen_stations:
+            seen_stations.add(code)
+            log(f"      [STATION ESTERA] {code} ({cc or '??'}) - {name}")
 
 
-def search_availability(session, origin, dest, flight_date):
+def inspect_resources(token):
+    log("=== 1. CONTROLLO TABELLE STATIONS / MARKETS DOTREZ ===")
+    endpoints = [
+        "/nsk/v1/resources/stations",
+        "/nsk/v2/resources/stations",
+        "/nsk/v1/resources/markets",
+        "/nsk/v2/resources/markets",
+    ]
+    seen_stations = set()
+    seen_markets = set()
+
+    for ep in endpoints:
+        try:
+            r = requests.get(
+                f"{BASE_DOTREZ}{ep}",
+                headers=base_headers(token),
+                timeout=20,
+            )
+            log(f"[RES] {ep} -> HTTP {r.status_code}")
+            if r.status_code == 200:
+                payload = r.json()
+                data = (
+                    payload.get("data")
+                    if isinstance(payload, dict)
+                    else payload
+                )
+                if isinstance(data, list):
+                    log(f"      Elementi trovati: {len(data)}")
+                    for item in data:
+                        parse_resource_item(item, seen_stations, seen_markets)
+        except Exception as e:
+            log(f"[WARN] {ep}: {e}")
+
+
+def check_lowfare_pair(token, origin, dest):
+    url = f"{BASE_DOTREZ}/nsk/v4/availability/lowfare/simple"
+    payload = {
+        "origin": origin,
+        "destination": dest,
+        "beginDate": START_STR,
+        "endDate": END_STR,
+        "passengers": {"types": [{"type": "ADT", "count": 1}]},
+        "codes": {"currencyCode": "EUR"},
+    }
+    try:
+        r = requests.post(
+            url,
+            headers=base_headers(token),
+            json=payload,
+            timeout=15,
+        )
+        if r.status_code == 200:
+            txt = r.text
+            has_data = '"fareAmount"' in txt or '"flights"' in txt
+            return (origin, dest, 200, has_data)
+        return (origin, dest, r.status_code, False)
+    except Exception:
+        return (origin, dest, 0, False)
+
+
+def probe_simple_date(token, origin, dest, probe_date):
     url = f"{BASE_DOTREZ}/nsk/v4/availability/search/simple"
     payload = {
         "origin": origin,
         "destination": dest,
-        "beginDate": flight_date,
+        "beginDate": probe_date,
         "passengers": {"types": [{"type": "ADT", "count": 1}]},
         "codes": {"currencyCode": "EUR"},
         "taxesAndFees": 2,
     }
     try:
-        r = session.post(url, json=payload, timeout=20)
+        r = requests.post(
+            url,
+            headers=base_headers(token),
+            json=payload,
+            timeout=12,
+        )
         if r.status_code == 200:
             return r.json()
     except Exception:
@@ -93,7 +229,7 @@ def search_availability(session, origin, dest, flight_date):
     return None
 
 
-def extract_flights(avail_json, route, fdate):
+def extract_flights(avail_json, fdate):
     found = []
 
     def walk(node, ctx):
@@ -113,28 +249,26 @@ def extract_flights(avail_json, route, fdate):
             ident = node.get("identifier")
             if isinstance(ident, dict) and ident.get("identifier"):
                 cc = ident.get("carrierCode") or "XZ"
-                new_ctx["flight_number"] = f"{cc}{ident['identifier']}"
+                new_ctx["fn"] = f"{cc}{ident['identifier']}"
             elif node.get("flightNumber"):
-                new_ctx["flight_number"] = str(node["flightNumber"])
+                new_ctx["fn"] = str(node["flightNumber"])
 
-            if "sold" in node and any(k in node for k in ("capacity", "lid", "available")):
+            if "sold" in node and any(
+                k in node for k in ("capacity", "lid", "available")
+            ):
                 std_raw = new_ctx.get("std", "")
-                std_clean = std_raw[11:16] if len(std_raw) >= 16 else std_raw
                 sta_raw = new_ctx.get("sta", "")
-                sta_clean = sta_raw[11:16] if len(sta_raw) >= 16 else sta_raw
-                cap = int(node.get("capacity") or node.get("lid") or 189)
-                sold = int(node.get("sold", 0))
-                lf = round((sold / cap) * 100, 1) if cap else 0.0
+                std_c = std_raw[11:16] if len(std_raw) >= 16 else std_raw
+                sta_c = sta_raw[11:16] if len(sta_raw) >= 16 else sta_raw
                 found.append({
                     "fdate": fdate,
-                    "month": fdate[:7],
-                    "std": std_clean,
-                    "sta": sta_clean,
-                    "route": route,
-                    "flight_number": new_ctx.get("flight_number", "XZ"),
-                    "capacity": cap,
-                    "sold": sold,
-                    "lf": lf,
+                    "fn": new_ctx.get("fn", "XZ"),
+                    "std": std_c,
+                    "sta": sta_c,
+                    "cap": int(
+                        node.get("capacity") or node.get("lid") or 189
+                    ),
+                    "sold": int(node.get("sold", 0)),
                 })
                 return
 
@@ -148,102 +282,90 @@ def extract_flights(avail_json, route, fdate):
     return found
 
 
-def get_or_create_tab(spreadsheet, title, cols=10):
-    try:
-        return spreadsheet.worksheet(title)
-    except gspread.WorksheetNotFound:
-        return spreadsheet.add_worksheet(title=title, rows=1000, cols=cols)
+def scan_route_full_summer(token, origin, dest, summer_dates):
+    flights = []
+    with ThreadPoolExecutor(max_workers=15) as ex:
+        futures = {
+            ex.submit(probe_simple_date, token, origin, dest, dt): dt
+            for dt in summer_dates
+        }
+        for fut in as_completed(futures):
+            dt = futures[fut]
+            data = fut.result()
+            if data:
+                flights.extend(extract_flights(data, dt))
+
+    flights.sort(key=lambda x: (x["fdate"], x["std"]))
+    return flights
 
 
 def main():
-    now_rome = datetime.now(ROME_TZ)
-    ts_str = now_rome.strftime("%Y-%m-%d %H:%M")
-    log(f"[START] Controllo Summer 2027 Aeroitalia QSR ({len(ROUTES)} tratte | {SUMMER_START} -> {SUMMER_END})")
+    token = get_token()
+    log(f"[OK] Token ottenuto. Summer: {START_STR} -> {END_STR}\n")
 
-    token = get_dotrez_token()
-    session = build_session(token)
+    inspect_resources(token)
 
-    total_days = (SUMMER_END - SUMMER_START).days + 1
-    tasks = [
-        (o, d, (SUMMER_START + timedelta(days=i)).strftime("%Y-%m-%d"))
-        for i in range(total_days)
-        for (o, d) in ROUTES
-    ]
-    log(f"[INFO] Invio {len(tasks)} chiamate availability...")
+    candidates = list(dict.fromkeys(INTL_CANDIDATES))
+    pairs = [(b, c) for b in XZ_BASES for c in candidates if b != c]
 
-    unique_flights = {}
-    with ThreadPoolExecutor(max_workers=16) as ex:
-        futures = {
-            ex.submit(search_availability, session, o, d, dt): (f"{o}-{d}", dt)
-            for (o, d, dt) in tasks
-        }
+    log(f"\n=== 2. SCANSIONE SUMMER ({len(pairs)} coppie PRG/ES/GR/RO) ===")
+    active_pairs = set()
+
+    with ThreadPoolExecutor(max_workers=15) as ex:
+        futures = [
+            ex.submit(check_lowfare_pair, token, o, d) for (o, d) in pairs
+        ]
         for fut in as_completed(futures):
-            route, fdate = futures[fut]
-            avail = fut.result()
-            if avail:
-                for fl in extract_flights(avail, route, fdate):
-                    key = (fl["fdate"], fl["route"], fl["flight_number"])
-                    unique_flights[key] = fl
+            o, d, status, has_data = fut.result()
+            if status == 200:
+                active_pairs.add((o, d))
+                tag = "CON VOLI" if has_data else "MERCATO APERTO (0 VOLI)"
+                log(f"   [200 OK] {o}-{d} -> {tag}")
 
-    log(f"[OK] Trovati {len(unique_flights)} voli Aeroitalia Summer 2027.")
+    full_pairs = set()
+    for o, d in active_pairs:
+        full_pairs.add((o, d))
+        full_pairs.add((d, o))
 
-    creds_json = json.loads(os.environ["GOOGLE_CREDENTIALS_JSON"])
-    scopes = [
-        "https://www.googleapis.com/auth/spreadsheets",
-        "https://www.googleapis.com/auth/drive",
-    ]
-    spreadsheet = gspread.authorize(
-        Credentials.from_service_account_info(creds_json, scopes=scopes)
-    ).open(SHEET_NAME)
-    ws = get_or_create_tab(spreadsheet, TAB_NAME, cols=10)
+    summer_dates = all_summer_dates()
+    log(
+        f"\n=== 3. DETTAGLIO GIORNALIERO SUMMER "
+        f"({len(full_pairs)} tratte x {len(summer_dates)} giorni) ==="
+    )
 
-    headers = [
-        "Data_Volo", "Mese", "STD", "STA", "Rotta", "Volo",
-        "Capacity", "Sold", "LF_%", "Ultimo_Aggiornamento"
-    ]
-    matrix = [headers]
+    if not full_pairs:
+        log("Nessuna rotta trovata su PRG, Spagna, Grecia o Romania.")
+        return
 
-    if unique_flights:
-        for fl in sorted(unique_flights.values(), key=lambda x: (x["fdate"], x["route"], x["std"])):
-            matrix.append([
-                fl["fdate"], fl["month"], fl["std"], fl["sta"], fl["route"],
-                fl["flight_number"], fl["capacity"], fl["sold"], fl["lf"], ts_str
-            ])
-    else:
-        matrix.append([
-            "NESSUN VOLO CARICATO", "", "", "", "QSR Summer 2027", "", "", "", "", ts_str
-        ])
+    for o, d in sorted(full_pairs):
+        fl_list = scan_route_full_summer(token, o, d, summer_dates)
+        if not fl_list:
+            log(f"[MERCATO CONFIGURATO MA 0 VOLI] {o}-{d}")
+            continue
 
-    ws.clear()
-    if ws.col_count < 10:
-        ws.add_cols(10 - ws.col_count)
-    if len(matrix) > ws.row_count:
-        ws.add_rows(len(matrix) - ws.row_count + 50)
+        first_dt = fl_list[0]["fdate"]
+        last_dt = fl_list[-1]["fdate"]
+        tot_fl = len(fl_list)
+        tot_cap = sum(x["cap"] for x in fl_list)
+        tot_sold = sum(x["sold"] for x in fl_list)
+        dows = sorted({
+            WEEKDAYS_IT[date.fromisoformat(x["fdate"]).weekday()]
+            for x in fl_list
+        }, key=lambda w: WEEKDAYS_IT.index(w))
+        sample_f = fl_list[0]
 
-    ws.update(values=matrix, range_name=f"A1:J{len(matrix)}", value_input_option="USER_ENTERED")
-    ws.format("A1:J1", {
-        "backgroundColor": {"red": 0.13, "green": 0.37, "blue": 0.25},
-        "textFormat": {"foregroundColor": {"red": 1.0, "green": 1.0, "blue": 1.0}, "bold": True},
-        "horizontalAlignment": "CENTER",
-    })
-    ws.format(f"A2:J{len(matrix)}", {"horizontalAlignment": "CENTER"})
-    ws.freeze(rows=1)
-
-    spreadsheet.batch_update({
-        "requests": [{
-            "autoResizeDimensions": {
-                "dimensions": {"sheetId": ws.id, "dimension": "COLUMNS", "startIndex": 0, "endIndex": 10}
-            }
-        }]
-    })
-    log(f"[OK] Scheda '{TAB_NAME}' aggiornata.")
+        log(
+            f"[ROTTA ATTIVA] {o}-{d} | Voli: {tot_fl} | "
+            f"Periodo: {first_dt} -> {last_dt} | "
+            f"Giorni: {','.join(dows)} | "
+            f"Es: {sample_f['fn']} {sample_f['std']}->{sample_f['sta']} | "
+            f"Sold: {tot_sold}/{tot_cap}"
+        )
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception:
-        log("[FATAL ERROR]")
         traceback.print_exc(file=sys.stdout)
-        sys.stdout.flush()
         sys.exit(1)
