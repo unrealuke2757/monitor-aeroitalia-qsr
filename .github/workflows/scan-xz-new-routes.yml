@@ -3,15 +3,21 @@ name: Scansione Nuove Rotte Aeroitalia
 on:
   workflow_dispatch:
     inputs:
-      probe_dates:
-        description: "Date da sondare separate da virgola (YYYY-MM-DD)"
+      summer_start:
+        description: "Inizio Summer (YYYY-MM-DD)"
         required: true
-        default: "2027-06-15,2027-06-19"
+        default: "2027-03-28"
+        type: string
+      summer_end:
+        description: "Fine Summer (YYYY-MM-DD)"
+        required: true
+        default: "2027-10-30"
         type: string
 
 jobs:
   scan-new-routes:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -27,5 +33,6 @@ jobs:
 
       - name: Run scan_xz_new_routes.py
         env:
-          PROBE_DATES: ${{ github.event.inputs.probe_dates }}
+          SUMMER_START: ${{ github.event.inputs.summer_start }}
+          SUMMER_END: ${{ github.event.inputs.summer_end }}
         run: python -u scan_xz_new_routes.py
