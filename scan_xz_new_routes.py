@@ -38,11 +38,11 @@ IT_AIRPORTS = {
     "FOG", "CUF", "PMF",
 }
 
-XZ_BASES = [
-    "QSR", "FCO", "LIN", "MXP", "BGY", "CTA", "PMO",
-    "CAG", "OLB", "CIY", "AHO", "TPS", "PEG", "AOI",
-    "VCE", "BLQ", "NAP", "GOA", "TRN", "TRS", "VRN",
-]
+ACTIVE_BASES = {
+    "QSR", "FCO", "LIN", "MXP", "CTA", "PMO",
+    "CAG", "OLB", "CIY", "AHO", "GOA", "TRN",
+    "TRS", "VRN", "VCE", "BLQ", "NAP", "PEG", "AOI", "FOG",
+}
 
 LONDON_AIRPORTS = {"LGW", "STN", "LTN", "SEN", "LHR", "LCY", "LON"}
 
@@ -139,57 +139,36 @@ def inspect_markets(token):
     active_db = set()
     draft_db = set()
 
-    try:
-        r = requests.get(
-            f"{BASE_DOTREZ}/nsk/v2/resources/markets",
-            headers=base_headers(token),
-            timeout=15,
-        )
-        log(f"[RES] HTTP {r.status_code}")
-        if r.status_code == 200:
-            raw = r.json()
-            items = raw.get("data") if isinstance(raw, dict) else raw
-            if not isinstance(items, list):
-                items = []
-            log(f"Record totali in tabella markets: {len(items)}")
-            if items and isinstance(items[0], dict):
-                log(f"Chiavi disponibili record DB: {sorted(items[0].keys())}")
+    r = requests.get(
+        f"{BASE_DOTREZ}/nsk/v2/resources/markets",
+        headers=base_headers(token),
+        timeout=15,
+    )
+    log(f"[RES] HTTP {r.status_code}")
+    if r.status_code == 200:
+        raw = r.json()
+        items = raw.get("data") if isinstance(raw, dict) else raw
+        if not isinstance(items, list):
+            items = []
+        log(f"Record totali in tabella markets: {len(items)}")
 
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                o = str(item.get("locationCode") or "").upper()
-                d = str(item.get("travelLocationCode") or "").upper()
-                inactive = bool(item.get("inActive"))
-                if len(o) != 3 or len(d) != 3:
-                    continue
-
-                if not inactive:
-                    active_db.add((o, d))
-                else:
-                    draft_db.add((o, d))
-
-            qsr_act = sorted(p for p in active_db if "QSR" in p)
-            qsr_drf = sorted(p for p in draft_db if "QSR" in p)
-            lon_act = sorted(
-                p for p in active_db if p[0] in LONDON_AIRPORTS or p[1] in LONDON_AIRPORTS
-            )
-            lon_drf = sorted(
-                p for p in draft_db if p[0] in LONDON_AIRPORTS or p[1] in LONDON_AIRPORTS
-            )
-
-            log(f"QSR attivi in DB ({len(qsr_act)}): {qsr_act}")
-            log(f"QSR bozze in DB ({len(qsr_drf)}): {qsr_drf}")
-            log(f"Londra attivi in DB ({len(lon_act)}): {lon_act}")
-            log(f"Londra bozze in DB ({len(lon_drf)}): {lon_drf}")
-    except Exception as e:
-        log(f"[WARN] markets: {e}")
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            o = str(item.get("locationCode") or "").upper()
+            d = str(item.get("travelLocationCode") or "").upper()
+            inactive = bool(item.get("inActive"))
+            if len(o) != 3 or len(d) != 3:
+                continue
+            if not inactive:
+                active_db.add((o, d))
+            else:
+                draft_db.add((o, d))
 
     return active_db, draft_db
 
 
 def sync_market_history(spreadsheet, active_db, draft_db, ts_str):
-    """Traccia la data di prima rilevazione di ogni mercato DB sul foglio."""
     current_states = {}
     for o, d in active_db:
         current_states[f"{o}-{d}"] = "ATTIVO"
@@ -342,28 +321,6 @@ def all_summer_dates():
     ]
 
 
-def is_kept_zero_flight_route(o, d, active_db, draft_db):
-    """Filtra fuori le vecchie rotte BGY e nazionali ferme con 0 voli."""
-    if "QSR" in (o, d):
-        return (o, d) in active_db or (o, d) in draft_db
-
-    # Scarta qualsiasi coppia con BGY che non abbia voli reali Summer
-    if "BGY" in (o, d):
-        return False
-
-    # Scarta nazionali con 0 voli (non QSR)
-    if o in IT_AIRPORTS and d in IT_AIRPORTS:
-        return False
-
-    # Tieni solo internazionali su basi attuali (no BGY) presenti in DB
-    if (o in XZ_BASES or d in XZ_BASES) and (
-        (o, d) in active_db or (o, d) in draft_db
-    ):
-        return True
-
-    return False
-
-
 def write_results_to_sheet(spreadsheet, all_rows, qsr_rows, ts_str):
     if spreadsheet is None:
         log("[INFO] GOOGLE_CREDENTIALS_JSON non impostato: salto scrittura.")
@@ -416,8 +373,8 @@ def write_results_to_sheet(spreadsheet, all_rows, qsr_rows, ts_str):
 
     matrix.append(
         pad15([
-            "2. NETWORK REALE FILTRATO "
-            "(VOLI SUMMER ATTIVI + MERCATI ESTERI NO-BGY)"
+            "2. NETWORK COMPLETO REALE ESTRATTO DAL SITO "
+            "(IN VENDITA + ATTIVI NO-BGY + BOZZE TARGET)"
         ])
     )
     matrix.append(pad15(headers))
@@ -467,7 +424,7 @@ def write_results_to_sheet(spreadsheet, all_rows, qsr_rows, ts_str):
     })
     log(
         f"[OK] Scritte {len(qsr_rows)} righe QSR e {len(all_rows)} righe "
-        f"filtrate nella scheda '{TAB_NAME}'."
+        f"nella scheda '{TAB_NAME}'."
     )
 
 
@@ -483,62 +440,47 @@ def main():
         spreadsheet, active_db, draft_db, ts_str
     )
 
+    # Sonda veloce per scoprire quali rotte hanno davvero voli in vendita
     intl_pairs = {
-        (b, t) for b in XZ_BASES for t in TARGET_INTL if b != t
+        (b, t) for b in ACTIVE_BASES for t in TARGET_INTL if b != t
     }
     qsr_dom_pairs = {
         ("QSR", it_apt) for it_apt in IT_AIRPORTS if it_apt != "QSR"
     }
-    base_dom_pairs = {
-        (b1, b2) for b1 in XZ_BASES for b2 in XZ_BASES if b1 != b2
+    # Escludi coppie con BGY e 0 voli dalla lista di partenza
+    active_no_bgy = {
+        (o, d) for (o, d) in active_db if "BGY" not in (o, d)
     }
 
-    all_probe_pairs = sorted(intl_pairs | qsr_dom_pairs | base_dom_pairs)
-    sample_dates = [
-        "2027-05-14",
-        "2027-07-13",
-        "2027-07-16",
-        "2027-07-18",
-    ]
+    all_probe_pairs = sorted(intl_pairs | qsr_dom_pairs | active_no_bgy)
+    sample_dates = ["2027-05-14", "2027-07-13", "2027-07-18"]
     tasks = [(o, d, dt) for dt in sample_dates for (o, d) in all_probe_pairs]
 
-    log(
-        f"\n=== 2. VERIFICA VOLI REALI LONDRA/PRG/ES/GR/RO + NAZIONALE "
-        f"({len(tasks)} test) ==="
-    )
-
+    log(f"\n=== 2. VERIFICA VOLI REALI ({len(tasks)} test rapidi) ===")
     routes_with_flights = set()
-    with ThreadPoolExecutor(max_workers=25) as ex:
+    with ThreadPoolExecutor(max_workers=30) as ex:
         futs = [
             ex.submit(check_pair_has_flights, token, o, d, dt)
             for (o, d, dt) in tasks
         ]
-        done = 0
         for fut in as_completed(futs):
-            done += 1
-            if done % 2000 == 0:
-                log(f"   ...avanzamento {done}/{len(tasks)}")
             o, d, fls = fut.result()
             if fls:
                 routes_with_flights.add((o, d))
+                routes_with_flights.add((d, o))
 
-    # Aggiungi solo le coppie DB rilevanti (no vecchie rotte BGY/nazionali ferme)
-    candidate_routes = set()
-    for o, d in routes_with_flights:
-        candidate_routes.add((o, d))
-        candidate_routes.add((d, o))
-
-    for o, d in active_db | draft_db:
-        if is_kept_zero_flight_route(o, d, active_db, draft_db):
-            candidate_routes.add((o, d))
-
+    # Scansiona i 217 giorni SOLO sulle rotte con voli reali o attive (no BGY)
+    routes_to_scan = sorted(routes_with_flights | active_no_bgy)
     summer_dates = all_summer_dates()
     log(
-        f"\n=== 3. DETTAGLIO SUMMER FILTRATO ({len(candidate_routes)} tratte) ==="
+        f"\n=== 3. SCANSIONE SUMMER ({len(routes_to_scan)} tratte attive) ==="
     )
 
     all_rows = []
-    for o, d in sorted(candidate_routes):
+    processed = set()
+
+    for o, d in routes_to_scan:
+        processed.add((o, d))
         route_str = f"{o}-{d}"
         ambito = (
             "Nazionale"
@@ -548,7 +490,7 @@ def main():
         first_seen = first_seen_map.get(route_str, "-")
 
         fl_list = []
-        with ThreadPoolExecutor(max_workers=15) as ex:
+        with ThreadPoolExecutor(max_workers=25) as ex:
             futs = {
                 ex.submit(probe_simple_date, token, o, d, dt): dt
                 for dt in summer_dates
@@ -561,14 +503,7 @@ def main():
 
         fl_list.sort(key=lambda x: (x["fdate"], x["std"]))
         if not fl_list:
-            if not is_kept_zero_flight_route(o, d, active_db, draft_db):
-                continue
-            stato = (
-                "ATTIVO IN DB (0 VOLI SUMMER)"
-                if (o, d) in active_db
-                else "BOZZA IN DB (inActive=True)"
-            )
-            log(f"[{stato}] {route_str} (rilevato: {first_seen})")
+            stato = "ATTIVO IN DB (0 VOLI SUMMER)"
             all_rows.append([
                 route_str, ambito, stato, first_seen, 0, "-", "-", "-",
                 "-", "-", "-", 0, 0, 0, 0.0,
@@ -596,8 +531,7 @@ def main():
 
         log(
             f"[IN VENDITA] {route_str} | Voli: {tot_fl} | "
-            f"{first_dt} -> {last_dt} | Giorni: {','.join(dows)} | "
-            f"Sold: {tot_sold}/{tot_cap}"
+            f"{first_dt} -> {last_dt} | Sold: {tot_sold}/{tot_cap}"
         )
 
         all_rows.append([
@@ -617,6 +551,39 @@ def main():
             tot_lib,
             lf_pct,
         ])
+
+    # Aggiungi in 0 secondi solo le bozze pertinenti (basi attive <-> target)
+    for o, d in sorted(draft_db):
+        if (o, d) in processed:
+            continue
+        is_relevant_draft = (
+            (o in ACTIVE_BASES and d in TARGET_INTL)
+            or (d in ACTIVE_BASES and o in TARGET_INTL)
+            or ("QSR" in (o, d))
+        )
+        if not is_relevant_draft:
+            continue
+        route_str = f"{o}-{d}"
+        ambito = (
+            "Nazionale"
+            if (o in IT_AIRPORTS and d in IT_AIRPORTS)
+            else "Internazionale"
+        )
+        first_seen = first_seen_map.get(route_str, "-")
+        all_rows.append([
+            route_str,
+            ambito,
+            "BOZZA IN DB (inActive=True)",
+            first_seen,
+            0, "-", "-", "-", "-", "-", "-", 0, 0, 0, 0.0,
+        ])
+
+    status_rank = {
+        "IN VENDITA SUL SITO": 0,
+        "ATTIVO IN DB (0 VOLI SUMMER)": 1,
+        "BOZZA IN DB (inActive=True)": 2,
+    }
+    all_rows.sort(key=lambda r: (status_rank.get(r[2], 9), r[0]))
 
     qsr_rows = [
         r for r in all_rows
