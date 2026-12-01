@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 import gspread
 import requests
 from google.oauth2.service_account import Credentials
+from requests.adapters import HTTPAdapter
 
 ROME_TZ = ZoneInfo("Europe/Rome")
 SUB_KEY = "67d318c9d50e453f93860a7600bcb910"
@@ -44,6 +45,11 @@ ACTIVE_BASES = {
     "TRS", "VRN", "VCE", "BLQ", "NAP", "PEG", "AOI", "FOG",
 }
 
+# Hub partner interline/codeshare da escludere (QR, EY, DL, ecc.)
+INTERLINE_HUBS = {
+    "DOH", "AUH", "ATL", "BOS", "DTW", "JFK", "MSP",
+}
+
 LONDON_AIRPORTS = {"LGW", "STN", "LTN", "SEN", "LHR", "LCY", "LON"}
 
 TARGET_INTL = LONDON_AIRPORTS | {
@@ -70,8 +76,11 @@ def log(msg):
     print(msg, flush=True)
 
 
-def base_headers(token=None):
-    h = {
+def make_session(token=None):
+    sess = requests.Session()
+    adapter = HTTPAdapter(pool_connections=35, pool_maxsize=35, max_retries=1)
+    sess.mount("https://", adapter)
+    headers = {
         "ocp-apim-subscription-key": SUB_KEY,
         "content-type": "application/json",
         "accept": "*/*",
@@ -84,30 +93,21 @@ def base_headers(token=None):
         "referer": "https://book.aeroitalia.com/",
     }
     if token:
-        h["authorization"] = token
-    return h
+        headers["authorization"] = token
+    sess.headers.update(headers)
+    return sess
 
 
-def get_token():
+def get_token(sess):
     for path in ("/nsk/v1/token", "/nsk/v2/token"):
-        r = requests.post(
-            f"{BASE_DOTREZ}{path}",
-            headers=base_headers(),
-            json={},
-            timeout=20,
-        )
+        r = sess.post(f"{BASE_DOTREZ}{path}", json={}, timeout=20)
         if r.status_code in (200, 201):
             d = r.json()
             tok = d.get("data", {}).get("token") or d.get("token")
             if tok:
                 return tok
 
-    r_anon = requests.post(
-        ANON_TOKEN_URL,
-        headers=base_headers(),
-        json={},
-        timeout=20,
-    )
+    r_anon = sess.post(ANON_TOKEN_URL, json={}, timeout=20)
     if r_anon.ok:
         d = r_anon.json()
         for k in ("dotrezToken", "nskToken", "accessToken", "token"):
@@ -134,16 +134,12 @@ def get_spreadsheet():
     return gspread.authorize(creds).open(SHEET_NAME)
 
 
-def inspect_markets(token):
+def inspect_markets(sess):
     log("=== 1. LETTURA TABELLA MERCATI DOTREZ (/nsk/v2/resources/markets) ===")
     active_db = set()
     draft_db = set()
 
-    r = requests.get(
-        f"{BASE_DOTREZ}/nsk/v2/resources/markets",
-        headers=base_headers(token),
-        timeout=15,
-    )
+    r = sess.get(f"{BASE_DOTREZ}/nsk/v2/resources/markets", timeout=15)
     log(f"[RES] HTTP {r.status_code}")
     if r.status_code == 200:
         raw = r.json()
@@ -160,6 +156,9 @@ def inspect_markets(token):
             inactive = bool(item.get("inActive"))
             if len(o) != 3 or len(d) != 3:
                 continue
+            if o in INTERLINE_HUBS or d in INTERLINE_HUBS:
+                continue
+
             if not inactive:
                 active_db.add((o, d))
             else:
@@ -222,7 +221,7 @@ def sync_market_history(spreadsheet, active_db, draft_db, ts_str):
     return first_seen_by_route
 
 
-def probe_simple_date(token, origin, dest, probe_date):
+def probe_simple_date(sess, origin, dest, probe_date):
     url = f"{BASE_DOTREZ}/nsk/v4/availability/search/simple"
     payload = {
         "origin": origin,
@@ -233,12 +232,7 @@ def probe_simple_date(token, origin, dest, probe_date):
         "taxesAndFees": 2,
     }
     try:
-        r = requests.post(
-            url,
-            headers=base_headers(token),
-            json=payload,
-            timeout=8,
-        )
+        r = sess.post(url, json=payload, timeout=8)
         if r.status_code == 200:
             return r.json()
     except Exception:
@@ -246,19 +240,30 @@ def probe_simple_date(token, origin, dest, probe_date):
     return None
 
 
-def extract_flights(avail_json, fdate):
+def extract_direct_xz_flights(avail_json, origin, dest, fdate):
+    """Estrae solo voli diretti point-to-point con vettore XZ (no interline/scali)."""
     found = []
     seen = set()
 
     def walk(node, ctx):
         if isinstance(node, dict):
+            # Se il nodo rappresenta un journey con piu tratte (scalo/interline), scarta
+            legs = node.get("legs")
+            if isinstance(legs, list) and len(legs) > 1:
+                return
+
             new_ctx = dict(ctx)
             des = node.get("designator")
             if isinstance(des, dict):
+                if des.get("origin"):
+                    new_ctx["orig"] = str(des["origin"]).upper()
+                if des.get("destination"):
+                    new_ctx["dest"] = str(des["destination"]).upper()
                 if des.get("departure"):
                     new_ctx["std"] = des["departure"]
                 if des.get("arrival"):
                     new_ctx["sta"] = des["arrival"]
+
             if node.get("std"):
                 new_ctx["std"] = node["std"]
             if node.get("sta"):
@@ -266,14 +271,23 @@ def extract_flights(avail_json, fdate):
 
             ident = node.get("identifier")
             if isinstance(ident, dict) and ident.get("identifier"):
-                cc = ident.get("carrierCode") or "XZ"
+                cc = str(ident.get("carrierCode") or "").upper()
+                new_ctx["cc"] = cc
                 new_ctx["fn"] = f"{cc}{ident['identifier']}"
-            elif node.get("flightNumber"):
-                new_ctx["fn"] = str(node["flightNumber"])
+            elif node.get("carrierCode"):
+                new_ctx["cc"] = str(node["carrierCode"]).upper()
 
             if "sold" in node and any(
                 k in node for k in ("capacity", "lid", "available")
             ):
+                cc = new_ctx.get("cc", "")
+                if cc and cc != "XZ":
+                    return
+                orig_leg = new_ctx.get("orig", origin)
+                dest_leg = new_ctx.get("dest", dest)
+                if orig_leg != origin or dest_leg != dest:
+                    return
+
                 std_raw = new_ctx.get("std", "")
                 sta_raw = new_ctx.get("sta", "")
                 std_c = std_raw[11:16] if len(std_raw) >= 16 else std_raw
@@ -306,11 +320,15 @@ def extract_flights(avail_json, fdate):
     return found
 
 
-def check_pair_has_flights(token, origin, dest, probe_date):
-    data = probe_simple_date(token, origin, dest, probe_date)
+def check_pair_has_flights(sess, origin, dest, probe_date):
+    data = probe_simple_date(sess, origin, dest, probe_date)
     if not data:
         return (origin, dest, [])
-    return (origin, dest, extract_flights(data, probe_date))
+    return (
+        origin,
+        dest,
+        extract_direct_xz_flights(data, origin, dest, probe_date),
+    )
 
 
 def all_summer_dates():
@@ -357,7 +375,10 @@ def write_results_to_sheet(spreadsheet, all_rows, qsr_rows, ts_str):
 
     matrix = []
     matrix.append(
-        pad15([f"1. QSR - DATI REALI ESTRATTI DAL SITO (Aggiornato: {ts_str})"])
+        pad15([
+            f"1. QSR - DATI REALI ESTRATTI DAL SITO "
+            f"(SOLO VOLI DIRETTI XZ | Aggiornato: {ts_str})"
+        ])
     )
     matrix.append(pad15(headers))
     qsr_hdr_row = 2
@@ -373,8 +394,8 @@ def write_results_to_sheet(spreadsheet, all_rows, qsr_rows, ts_str):
 
     matrix.append(
         pad15([
-            "2. NETWORK COMPLETO REALE ESTRATTO DAL SITO "
-            "(IN VENDITA + ATTIVI NO-BGY + BOZZE TARGET)"
+            "2. NETWORK REALE ESTRATTO DAL SITO "
+            "(SOLO VOLI DIRETTI XZ + DB NO-BGY/NO-INTERLINE)"
         ])
     )
     matrix.append(pad15(headers))
@@ -431,23 +452,25 @@ def write_results_to_sheet(spreadsheet, all_rows, qsr_rows, ts_str):
 def main():
     now_rome = datetime.now(ROME_TZ)
     ts_str = now_rome.strftime("%Y-%m-%d %H:%M")
-    token = get_token()
+
+    sess = make_session()
+    token = get_token(sess)
+    sess.headers.update({"authorization": token})
     log(f"[OK] Token ottenuto. Summer: {START_STR} -> {END_STR}\n")
 
     spreadsheet = get_spreadsheet()
-    active_db, draft_db = inspect_markets(token)
+    active_db, draft_db = inspect_markets(sess)
     first_seen_map = sync_market_history(
         spreadsheet, active_db, draft_db, ts_str
     )
 
-    # Sonda veloce per scoprire quali rotte hanno davvero voli in vendita
+    # Sonda rapida su 3 date Summer per isolare SOLO le tratte con voli reali XZ
     intl_pairs = {
         (b, t) for b in ACTIVE_BASES for t in TARGET_INTL if b != t
     }
     qsr_dom_pairs = {
         ("QSR", it_apt) for it_apt in IT_AIRPORTS if it_apt != "QSR"
     }
-    # Escludi coppie con BGY e 0 voli dalla lista di partenza
     active_no_bgy = {
         (o, d) for (o, d) in active_db if "BGY" not in (o, d)
     }
@@ -456,11 +479,11 @@ def main():
     sample_dates = ["2027-05-14", "2027-07-13", "2027-07-18"]
     tasks = [(o, d, dt) for dt in sample_dates for (o, d) in all_probe_pairs]
 
-    log(f"\n=== 2. VERIFICA VOLI REALI ({len(tasks)} test rapidi) ===")
+    log(f"\n=== 2. DISCOVERY VOLI REALI DIRETTI XZ ({len(tasks)} test) ===")
     routes_with_flights = set()
     with ThreadPoolExecutor(max_workers=30) as ex:
         futs = [
-            ex.submit(check_pair_has_flights, token, o, d, dt)
+            ex.submit(check_pair_has_flights, sess, o, d, dt)
             for (o, d, dt) in tasks
         ]
         for fut in as_completed(futs):
@@ -469,11 +492,12 @@ def main():
                 routes_with_flights.add((o, d))
                 routes_with_flights.add((d, o))
 
-    # Scansiona i 217 giorni SOLO sulle rotte con voli reali o attive (no BGY)
-    routes_to_scan = sorted(routes_with_flights | active_no_bgy)
+    # Scansiona i 217 giorni SOLO sulle tratte che hanno davvero voli in vendita!
+    routes_to_scan = sorted(routes_with_flights)
     summer_dates = all_summer_dates()
     log(
-        f"\n=== 3. SCANSIONE SUMMER ({len(routes_to_scan)} tratte attive) ==="
+        f"\n=== 3. DETTAGLIO 217 GIORNI SOLO SULLE {len(routes_to_scan)} "
+        f"TRATTE CON VOLI REALI ==="
     )
 
     all_rows = []
@@ -492,22 +516,19 @@ def main():
         fl_list = []
         with ThreadPoolExecutor(max_workers=25) as ex:
             futs = {
-                ex.submit(probe_simple_date, token, o, d, dt): dt
+                ex.submit(probe_simple_date, sess, o, d, dt): dt
                 for dt in summer_dates
             }
             for fut in as_completed(futs):
                 dt = futs[fut]
                 data = fut.result()
                 if data:
-                    fl_list.extend(extract_flights(data, dt))
+                    fl_list.extend(
+                        extract_direct_xz_flights(data, o, d, dt)
+                    )
 
         fl_list.sort(key=lambda x: (x["fdate"], x["std"]))
         if not fl_list:
-            stato = "ATTIVO IN DB (0 VOLI SUMMER)"
-            all_rows.append([
-                route_str, ambito, stato, first_seen, 0, "-", "-", "-",
-                "-", "-", "-", 0, 0, 0, 0.0,
-            ])
             continue
 
         first_dt = fl_list[0]["fdate"]
@@ -552,9 +573,29 @@ def main():
             lf_pct,
         ])
 
-    # Aggiungi in 0 secondi solo le bozze pertinenti (basi attive <-> target)
-    for o, d in sorted(draft_db):
+    # Aggiungi subito (0s) i mercati ATTIVI in DB (no BGY) con 0 voli Summer
+    for o, d in sorted(active_no_bgy):
         if (o, d) in processed:
+            continue
+        processed.add((o, d))
+        route_str = f"{o}-{d}"
+        ambito = (
+            "Nazionale"
+            if (o in IT_AIRPORTS and d in IT_AIRPORTS)
+            else "Internazionale"
+        )
+        first_seen = first_seen_map.get(route_str, "-")
+        all_rows.append([
+            route_str,
+            ambito,
+            "ATTIVO IN DB (0 VOLI SUMMER)",
+            first_seen,
+            0, "-", "-", "-", "-", "-", "-", 0, 0, 0, 0.0,
+        ])
+
+    # Aggiungi subito (0s) le BOZZE pertinenti (no BGY, no interline)
+    for o, d in sorted(draft_db):
+        if (o, d) in processed or "BGY" in (o, d):
             continue
         is_relevant_draft = (
             (o in ACTIVE_BASES and d in TARGET_INTL)
