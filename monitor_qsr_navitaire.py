@@ -117,10 +117,15 @@ def extract_flights(avail_json, route, fdate):
                     new_ctx["fare_key"] = fkey
 
             des = node.get("designator")
-            if isinstance(des, dict) and des.get("departure"):
-                new_ctx["std"] = des["departure"]
-            elif node.get("std"):
+            if isinstance(des, dict):
+                if des.get("departure"):
+                    new_ctx["std"] = des["departure"]
+                if des.get("arrival"):
+                    new_ctx["sta"] = des["arrival"]
+            if node.get("std"):
                 new_ctx["std"] = node["std"]
+            if node.get("sta"):
+                new_ctx["sta"] = node["sta"]
 
             ident = node.get("identifier")
             if isinstance(ident, dict) and ident.get("identifier"):
@@ -132,6 +137,8 @@ def extract_flights(avail_json, route, fdate):
             if "sold" in node and any(k in node for k in ("capacity", "lid", "available")):
                 std_raw = new_ctx.get("std", "")
                 std_clean = std_raw[11:16] if len(std_raw) >= 16 else std_raw
+                sta_raw = new_ctx.get("sta", "")
+                sta_clean = sta_raw[11:16] if len(sta_raw) >= 16 else sta_raw
                 found.append({
                     "route": route,
                     "fdate": fdate,
@@ -139,6 +146,7 @@ def extract_flights(avail_json, route, fdate):
                     "flight_number": new_ctx.get("flight_number", "XZ"),
                     "std_raw": std_raw,
                     "std": std_clean,
+                    "sta": sta_clean,
                     "capacity": int(node.get("capacity") or node.get("lid") or 189),
                     "sold": int(node.get("sold", 0)),
                     "journey_key": new_ctx.get("journey_key"),
@@ -239,7 +247,7 @@ def safe_int(val, default=0):
         return default
 
 
-def get_or_create_tab(spreadsheet, title, cols=15):
+def get_or_create_tab(spreadsheet, title, cols=16):
     try:
         return spreadsheet.worksheet(title)
     except gspread.WorksheetNotFound:
@@ -255,18 +263,23 @@ def load_existing_flights(ws):
     for r in rows[1:]:
         if len(r) < 15 or not r[0]:
             continue
-        key = (r[0], r[3], r[4])
+        # Compatibilità con vecchie righe da 15 colonne (senza STA)
+        if len(r) == 15:
+            r = r[:3] + [""] + r[3:]
+
+        key = (r[0], r[4], r[5])  # (Data_Volo, Rotta, Volo)
         db[key] = {
             "fdate": r[0],
             "month": r[1],
             "std": r[2],
-            "route": r[3],
-            "flight_number": r[4],
-            "capacity": safe_int(r[5]),
-            "sold_ieri": safe_int(r[6]),
-            "sold_oggi": safe_int(r[7]),
-            "checked_in": safe_int(r[11], None) if str(r[11]).strip() != "" else None,
-            "last_update": r[14],
+            "sta": r[3],
+            "route": r[4],
+            "flight_number": r[5],
+            "capacity": safe_int(r[6]),
+            "sold_ieri": safe_int(r[7]),
+            "sold_oggi": safe_int(r[8]),
+            "checked_in": safe_int(r[12], None) if str(r[12]).strip() != "" else None,
+            "last_update": r[15],
         }
     return db
 
@@ -298,7 +311,7 @@ def aggregate_group(flights_list):
 
 def write_winter_tab(spreadsheet, ws, db):
     headers = [
-        "Data_Volo", "Mese", "STD", "Rotta", "Volo", "Capacity",
+        "Data_Volo", "Mese", "STD", "STA", "Rotta", "Volo", "Capacity",
         "Sold_Ieri", "Sold_Oggi", "Delta_Sold", "LF_Sold_%", "Delta_LF_%",
         "Checked_In", "LF_Checkin_%", "No_Show", "Ultimo_Aggiornamento"
     ]
@@ -316,176 +329,28 @@ def write_winter_tab(spreadsheet, ws, db):
         no_show = (s_oggi - chk) if chk is not None else ""
 
         matrix.append([
-            f["fdate"], f["month"], f["std"], f["route"], f["flight_number"], cap,
+            f["fdate"], f["month"], f["std"], f.get("sta", ""), f["route"], f["flight_number"], cap,
             s_ieri, s_oggi, delta_s, lf_oggi, delta_lf,
             chk if chk is not None else "", lf_chk, no_show, f["last_update"]
         ])
 
     ws.clear()
+    if ws.col_count < 16:
+        ws.add_cols(16 - ws.col_count)
     if len(matrix) > ws.row_count:
         ws.add_rows(len(matrix) - ws.row_count + 100)
 
-    ws.update(values=matrix, range_name=f"A1:O{len(matrix)}", value_input_option="USER_ENTERED")
-    ws.format("A1:O1", {
+    ws.update(values=matrix, range_name=f"A1:P{len(matrix)}", value_input_option="USER_ENTERED")
+    ws.format("A1:P1", {
         "backgroundColor": {"red": 0.09, "green": 0.22, "blue": 0.42},
         "textFormat": {"foregroundColor": {"red": 1.0, "green": 1.0, "blue": 1.0}, "bold": True},
         "horizontalAlignment": "CENTER",
     })
-    ws.format(f"A2:O{len(matrix)}", {"horizontalAlignment": "CENTER"})
+    ws.format(f"A2:P{len(matrix)}", {"horizontalAlignment": "CENTER"})
     ws.freeze(rows=1)
-    ws.set_basic_filter(f"A1:O{len(matrix)}")
+    ws.set_basic_filter(f"A1:P{len(matrix)}")
 
     spreadsheet.batch_update({
         "requests": [{
             "autoResizeDimensions": {
-                "dimensions": {"sheetId": ws.id, "dimension": "COLUMNS", "startIndex": 0, "endIndex": 15}
-            }
-        }]
-    })
-
-
-def write_dashboard_tab(spreadsheet, ws, db, ts_str):
-    all_fl = list(db.values())
-    cols_header = [
-        "Categoria", "Voli", "Capacity", "Sold_Ieri", "Sold_Oggi", "Delta_Sold",
-        "LF_Sold_%", "Delta_LF_%", "Voli_Chk", "Checked_In", "LF_Checkin_%", "No_Show"
-    ]
-
-    matrix, header_rows = [], []
-
-    matrix.append([f"DASHBOARD WINTER QSR (Aggiornato: {ts_str})"] + [""] * 11)
-    matrix.append(["1. TOTALE GENERALE SEASON"] + [""] * 11)
-    matrix.append(cols_header)
-    header_rows.append(len(matrix))
-    matrix.append(["TOTALE SEASON"] + aggregate_group(all_fl))
-    matrix.append([""] * 12)
-
-    matrix.append(["2. TOTALI PER ROTTA"] + [""] * 11)
-    matrix.append(cols_header)
-    header_rows.append(len(matrix))
-    for o, d in ROUTES:
-        r = f"{o}-{d}"
-        r_fl = [f for f in all_fl if f["route"] == r]
-        if r_fl:
-            matrix.append([r] + aggregate_group(r_fl))
-    matrix.append([""] * 12)
-
-    matrix.append(["3. TOTALI PER MESE"] + [""] * 11)
-    matrix.append(cols_header)
-    header_rows.append(len(matrix))
-    for m in sorted({f["month"] for f in all_fl}):
-        m_fl = [f for f in all_fl if f["month"] == m]
-        matrix.append([m] + aggregate_group(m_fl))
-
-    ws.clear()
-    ws.update(values=matrix, range_name=f"A1:L{len(matrix)}", value_input_option="USER_ENTERED")
-    ws.format("A1:L1", {"textFormat": {"bold": True, "fontSize": 12}})
-    for r_idx in header_rows:
-        ws.format(f"A{r_idx}:L{r_idx}", {
-            "backgroundColor": {"red": 0.09, "green": 0.22, "blue": 0.42},
-            "textFormat": {"foregroundColor": {"red": 1.0, "green": 1.0, "blue": 1.0}, "bold": True},
-            "horizontalAlignment": "CENTER",
-        })
-    ws.format(f"B2:L{len(matrix)}", {"horizontalAlignment": "CENTER"})
-
-    spreadsheet.batch_update({
-        "requests": [{
-            "autoResizeDimensions": {
-                "dimensions": {"sheetId": ws.id, "dimension": "COLUMNS", "startIndex": 0, "endIndex": 12}
-            }
-        }]
-    })
-
-
-def main():
-    log("[START] Avvio script monitoraggio QSR...")
-    now_rome = datetime.now(ROME_TZ)
-    today = now_rome.date()
-    today_str = today.strftime("%Y-%m-%d")
-    ts_str = now_rome.strftime("%Y-%m-%d %H:%M")
-
-    is_manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-    do_full_winter = is_manual or (now_rome.hour == 8 and now_rome.minute < 15)
-
-    creds_json = json.loads(os.environ["GOOGLE_CREDENTIALS_JSON"])
-    scopes = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
-    spreadsheet = gspread.authorize(Credentials.from_service_account_info(creds_json, scopes=scopes)).open(SHEET_NAME)
-
-    ws_winter = get_or_create_tab(spreadsheet, "Winter_Voli", cols=15)
-    ws_dash = get_or_create_tab(spreadsheet, "Dashboard_Totali", cols=12)
-
-    db = load_existing_flights(ws_winter)
-    token = get_dotrez_token()
-    log(f"[OK] Token ottenuto. Voli gia in memoria: {len(db)}")
-
-    total_days = (WINTER_END - today).days + 1 if do_full_winter else 3
-    tasks = [
-        (origin, dest, (today + timedelta(days=d)).strftime("%Y-%m-%d"))
-        for d in range(total_days)
-        for (origin, dest) in ROUTES
-    ]
-    log(f"Avvio rilevazione ({'WINTER COMPLETA' if do_full_winter else 'CHECK-IN PERIODICO'}): {len(tasks)} chiamate...")
-
-    fetched = []
-    with ThreadPoolExecutor(max_workers=10) as ex:
-        futures = {
-            ex.submit(search_availability, token, o, d, dt): (f"{o}-{d}", dt)
-            for (o, d, dt) in tasks
-        }
-        for fut in as_completed(futures):
-            route, fdate = futures[fut]
-            avail = fut.result()
-            if avail:
-                fetched.extend(extract_flights(avail, route, fdate))
-
-    log(f"[OK] Estratti {len(fetched)} voli dalle availability.")
-
-    for fl in fetched:
-        key = (fl["fdate"], fl["route"], fl["flight_number"])
-        old = db.get(key)
-
-        if old:
-            old_date = old["last_update"][:10] if old["last_update"] else ""
-            sold_ieri = old["sold_oggi"] if old_date != today_str else old["sold_ieri"]
-            checked_in = old["checked_in"]
-        else:
-            sold_ieri = fl["sold"]
-            checked_in = None
-
-        # Aggiorna Checked_In ad ogni passaggio nelle 48h prima del volo, fino a T-3h 10m (190 min)
-        mins = minutes_to_departure(fl["std_raw"], fl["fdate"], fl["std"], now_rome)
-        if mins is not None and 190 <= mins <= 2880:
-            chk = get_checked_in_from_seatmap(fl["journey_key"], fl["fare_key"])
-            if chk is not None:
-                checked_in = chk
-                log(f"[CHECK-IN] {fl['route']} {fl['fdate']} {fl['std']} (T-{int(mins)}m) -> Chk: {checked_in}/{fl['sold']}")
-
-        db[key] = {
-            "fdate": fl["fdate"],
-            "month": fl["month"],
-            "std": fl["std"],
-            "route": fl["route"],
-            "flight_number": fl["flight_number"],
-            "capacity": fl["capacity"],
-            "sold_ieri": sold_ieri,
-            "sold_oggi": fl["sold"],
-            "checked_in": checked_in,
-            "last_update": ts_str,
-        }
-
-    if fetched:
-        write_winter_tab(spreadsheet, ws_winter, db)
-        write_dashboard_tab(spreadsheet, ws_dash, db, ts_str)
-        log(f"[OK] Aggiornati Winter_Voli ({len(db)} voli) e Dashboard_Totali.")
-    else:
-        log("[WARN] Nessun volo estratto da Navitaire.")
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except Exception:
-        log("[FATAL ERROR]")
-        traceback.print_exc(file=sys.stdout)
-        sys.stdout.flush()
-        sys.exit(1)
+                "dimensions": {"sheetId": ws.id, "dimension": "COLUMNS", "startIndex": 0, "end
