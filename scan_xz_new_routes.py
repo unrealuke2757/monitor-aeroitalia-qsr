@@ -135,51 +135,11 @@ def load_station_names(token):
     return names
 
 
-def extract_markets_from_json(node, markets_set):
-    if isinstance(node, dict):
-        o = (
-            node.get("origin")
-            or node.get("originStationCode")
-            or node.get("departureStation")
-        )
-        d = (
-            node.get("destination")
-            or node.get("destinationStationCode")
-            or node.get("arrivalStation")
-        )
-        if (
-            isinstance(o, str)
-            and isinstance(d, str)
-            and len(o) == 3
-            and len(d) == 3
-        ):
-            markets_set.add((o.upper(), d.upper()))
-
-        for k, v in node.items():
-            if (
-                isinstance(k, str)
-                and len(k) == 3
-                and k.isalpha()
-                and isinstance(v, list)
-            ):
-                for dest in v:
-                    if (
-                        isinstance(dest, str)
-                        and len(dest) == 3
-                        and dest.isalpha()
-                    ):
-                        markets_set.add((k.upper(), dest.upper()))
-            else:
-                extract_markets_from_json(v, markets_set)
-    elif isinstance(node, list):
-        for item in node:
-            extract_markets_from_json(item, markets_set)
-
-
 def inspect_markets(token, station_names):
     log("=== 1. TABELLA MERCATI AEROITALIA (/nsk/v2/resources/markets) ===")
-    target_markets = set()
-    other_intl = set()
+    active_intl = set()
+    draft_target = set()
+    dom_active_count = 0
 
     try:
         r = requests.get(
@@ -190,28 +150,52 @@ def inspect_markets(token, station_names):
         log(f"[RES] HTTP {r.status_code}")
         if r.status_code == 200:
             raw = r.json()
-            all_markets = set()
-            extract_markets_from_json(raw, all_markets)
-            log(f"Totale coppie configurate da XZ nel DB: {len(all_markets)}")
-            if not all_markets:
-                log(f"[DEBUG SAMPLE] {str(raw)[:500]}")
+            items = raw.get("data") if isinstance(raw, dict) else raw
+            if not isinstance(items, list):
+                items = []
+            log(f"Record totali in tabella markets: {len(items)}")
 
-            for o, d in sorted(all_markets):
-                if o in TARGET_AIRPORTS or d in TARGET_AIRPORTS:
-                    target_markets.add((o, d))
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                o = str(item.get("locationCode") or "").upper()
+                d = str(item.get("travelLocationCode") or "").upper()
+                inactive = bool(item.get("inActive"))
+                if len(o) != 3 or len(d) != 3:
+                    continue
+
+                is_intl = (o not in IT_AIRPORTS) or (d not in IT_AIRPORTS)
+                if not inactive:
+                    if is_intl:
+                        active_intl.add((o, d))
+                    else:
+                        dom_active_count += 1
+                else:
+                    if (o in TARGET_AIRPORTS or d in TARGET_AIRPORTS) and (
+                        o in XZ_BASES or d in XZ_BASES
+                    ):
+                        draft_target.add((o, d))
+
+            log(f"Mercati nazionali attivi (inActive=False): {dom_active_count}")
+            log(f"Mercati ESTERI attivi (inActive=False): {len(active_intl)}")
+            for o, d in sorted(active_intl):
+                no = station_names.get(o, "")
+                nd = station_names.get(d, "")
+                log(f"   [ATTIVO DB] {o} ({no}) -> {d} ({nd})")
+
+            if draft_target:
+                log(
+                    f"Mercati PRG/ES/GR/RO in bozza (inActive=True): "
+                    f"{len(draft_target)}"
+                )
+                for o, d in sorted(draft_target):
                     no = station_names.get(o, "")
                     nd = station_names.get(d, "")
-                    log(f"   [TARGET DB] {o} ({no}) -> {d} ({nd})")
-                elif o not in IT_AIRPORTS or d not in IT_AIRPORTS:
-                    other_intl.add((o, d))
-
-            log(f"Altri mercati esteri in DB ({len(other_intl)}):")
-            for o, d in sorted(other_intl):
-                log(f"   [ESTERO DB] {o} -> {d}")
+                    log(f"   [BOZZA DB] {o} ({no}) -> {d} ({nd})")
     except Exception as e:
         log(f"[WARN] markets: {e}")
 
-    return target_markets
+    return active_intl
 
 
 def probe_simple_date(token, origin, dest, probe_date):
@@ -311,11 +295,16 @@ def main():
     log(f"[OK] Token ottenuto. Summer: {START_STR} -> {END_STR}\n")
 
     station_names = load_station_names(token)
-    db_target_markets = inspect_markets(token, station_names)
+    active_intl_db = inspect_markets(token, station_names)
 
     targets_sorted = sorted(TARGET_AIRPORTS)
     pairs = [(b, t) for b in XZ_BASES for t in targets_sorted if b != t]
-    sample_dates = ["2027-07-13", "2027-07-17"]
+    sample_dates = [
+        "2027-05-14",
+        "2027-07-13",
+        "2027-07-16",
+        "2027-07-18",
+    ]
 
     tasks = [(o, d, dt) for dt in sample_dates for (o, d) in pairs]
     log(
@@ -331,7 +320,7 @@ def main():
         done = 0
         for fut in as_completed(futs):
             done += 1
-            if done % 500 == 0:
+            if done % 1000 == 0:
                 log(f"   ...avanzamento {done}/{len(tasks)}")
             o, d, dt, fls = fut.result()
             if fls:
@@ -343,14 +332,13 @@ def main():
                     f"({f0['sold']}/{f0['cap']})"
                 )
 
-    for o, d in db_target_markets:
-        if o in IT_AIRPORTS:
+    for o, d in active_intl_db:
+        if o in TARGET_AIRPORTS or d in TARGET_AIRPORTS:
             routes_with_flights.add((o, d))
 
     if not routes_with_flights:
         log(
-            "\nNessun volo ancora caricato in vendita su PRG, Spagna, "
-            "Grecia o Romania (controlla la sezione 1 sopra per i mercati DB)."
+            "\nNessun volo caricato in vendita su PRG, Spagna, Grecia o Romania."
         )
         return
 
@@ -379,7 +367,7 @@ def main():
 
         fl_list.sort(key=lambda x: (x["fdate"], x["std"]))
         if not fl_list:
-            log(f"[IN DB MA 0 VOLI SUMMER] {o}-{d}")
+            log(f"[ATTIVO IN DB MA 0 VOLI SUMMER] {o}-{d}")
             continue
 
         first_dt = fl_list[0]["fdate"]
