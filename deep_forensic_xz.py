@@ -107,6 +107,8 @@ def analyze_markets_and_duplicates(sess):
     items = raw.get("data") if isinstance(raw, dict) else raw
 
     by_pair = defaultdict(list)
+    all_db_pairs = set()
+
     for it in items or []:
         if not isinstance(it, dict):
             continue
@@ -116,6 +118,10 @@ def analyze_markets_and_duplicates(sess):
             continue
         if o in INTERLINE_HUBS or d in INTERLINE_HUBS:
             continue
+
+        all_db_pairs.add((o, d))
+        all_db_pairs.add((d, o))
+
         inactive = bool(it.get("inActive"))
         eci = int(it.get("earliestCheckInFrom") or 0)
         lci = int(it.get("latestCheckInFrom") or 0)
@@ -157,10 +163,17 @@ def analyze_markets_and_duplicates(sess):
 
     log(
         f"Totale coppie uniche (no interline): {len(by_pair)} | "
+        f"Coppie simmetriche A/R in DB: {len(all_db_pairs)} | "
         f"Doppi record: {len(duplicates_rows)} | "
         f"Bozze con profilo DCS (LCI>0): {len(dcs_configured_drafts)}"
     )
-    return market_state_map, duplicates_rows, dcs_configured_drafts, qsr_db_rows
+    return (
+        market_state_map,
+        duplicates_rows,
+        dcs_configured_drafts,
+        qsr_db_rows,
+        sorted(all_db_pairs),
+    )
 
 
 def analyze_stations_and_searchmask(sess):
@@ -219,16 +232,14 @@ def analyze_stations_and_searchmask(sess):
     return station_state_map, config_rows, qsr_sm_dests
 
 
-def check_summer_flights_quick(sess):
-    """Verifica rapida dei voli Summer 2027 caricati su QSR e tratte chiave."""
-    log("\n=== 3. VERIFICA RAPIDA VOLI SUMMER 2027 (QSR + TRATTE CHIAVE) ===")
+def check_summer_flights_quick(sess, db_pairs):
+    """Verifica i voli Summer 2027 solo sulle rotte reali del DB markets (A/R)."""
+    log("\n=== 3. VERIFICA VOLI SUMMER 2027 SU MERCATI REALI DB (INCLUSI RITORNI) ===")
+    # Filtra solo coppie dove almeno uno scalo e' in WATCH_STATIONS per restare nei tempi di esecuzione
     pairs_to_check = [
-        ("QSR", "GOA"), ("QSR", "LIN"), ("QSR", "MXP"), ("QSR", "TRN"),
-        ("QSR", "TRS"), ("QSR", "CTA"), ("QSR", "OLB"), ("QSR", "CAG"),
-        ("QSR", "IBZ"), ("QSR", "PMI"), ("QSR", "JMK"), ("QSR", "JTR"),
-        ("QSR", "MAD"), ("QSR", "PRG"), ("QSR", "STN"),
-        ("FCO", "IBZ"), ("FCO", "MAD"), ("FCO", "PRG"), ("FCO", "ATH"),
-        ("FCO", "OTP"), ("FCO", "BCM"), ("BGY", "CTA"), ("BGY", "FOG"),
+        (o, d)
+        for (o, d) in db_pairs
+        if (o in WATCH_STATIONS or d in WATCH_STATIONS) and o != d
     ]
     probe_dates = ["2027-04-15", "2027-05-16", "2027-07-18", "2027-08-15"]
     url = f"{BASE_DOTREZ}/nsk/v4/availability/search/simple"
@@ -252,7 +263,9 @@ def check_summer_flights_quick(sess):
 
     hits_by_route = defaultdict(list)
     tasks = [(o, d, dt) for (o, d) in pairs_to_check for dt in probe_dates]
-    with ThreadPoolExecutor(max_workers=10) as ex:
+    log(f"   Sondaggio {len(pairs_to_check)} rotte reali DB x {len(probe_dates)} date ({len(tasks)} test)...")
+
+    with ThreadPoolExecutor(max_workers=12) as ex:
         futs = [ex.submit(probe_one, o, d, dt) for (o, d, dt) in tasks]
         for fut in as_completed(futs):
             res = fut.result()
@@ -296,7 +309,6 @@ def fetch_wayback_october_content():
             return extracted_routes
         rows = r.json()[1:]
 
-        # Salva subito tutti gli URL archiviati di rotte/destinazioni
         pages_to_download = []
         for row in rows:
             if len(row) < 4:
@@ -314,7 +326,6 @@ def fetch_wayback_october_content():
                 if "text/html" in mime and len(pages_to_download) < 4:
                     pages_to_download.append((ts, dt_fmt, orig))
 
-        # Scarica il contenuto raw (id_) delle pagine principali di ottobre 2026
         for ts, dt_fmt, orig in pages_to_download:
             raw_wb_url = f"https://web.archive.org/web/{ts}id_/{orig}"
             try:
@@ -381,7 +392,6 @@ def update_live_changelog(
                 changes.append([ts_str, ambito, cat, target, old_v, new_v])
                 log(f"   [DIFF RILEVATO] [{ambito}] {cat} {target}: {old_v} -> {new_v}")
 
-    # Salva nuovo snapshot
     snap_mat = [["Chiave", "Valore", "Aggiornato"]]
     for k in sorted(current_kv.keys()):
         snap_mat.append([k, current_kv[k], ts_str])
@@ -395,7 +405,6 @@ def update_live_changelog(
         value_input_option="USER_ENTERED",
     )
 
-    # Aggiorna scheda Changelog_Live_XZ (con tabellina QSR separata in alto)
     try:
         ws_chg = spreadsheet.worksheet(CHANGELOG_TAB)
     except gspread.WorksheetNotFound:
@@ -522,13 +531,17 @@ def main():
     log(f"[OK] Token ottenuto ({ts_str})\n")
 
     spreadsheet = get_spreadsheet()
-    market_state_map, duplicates_rows, dcs_configured_drafts, qsr_db_rows = (
-        analyze_markets_and_duplicates(sess)
-    )
+    (
+        market_state_map,
+        duplicates_rows,
+        dcs_configured_drafts,
+        qsr_db_rows,
+        db_pairs,
+    ) = analyze_markets_and_duplicates(sess)
     station_state_map, config_rows, qsr_sm_dests = (
         analyze_stations_and_searchmask(sess)
     )
-    flight_summary = check_summer_flights_quick(sess)
+    flight_summary = check_summer_flights_quick(sess, db_pairs)
     archived_routes = fetch_wayback_october_content()
 
     update_live_changelog(
