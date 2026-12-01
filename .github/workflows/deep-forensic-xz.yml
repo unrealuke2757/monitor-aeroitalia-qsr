@@ -17,8 +17,10 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install dependencies
-        run: pip install requests gspread google-auth
+      - name: Install dependencies and Playwright
+        run: |
+          pip install requests gspread google-auth playwright
+          playwright install chromium
 
       - name: Run deep_forensic_xz.py
         env:
