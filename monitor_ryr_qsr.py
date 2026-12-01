@@ -379,4 +379,4 @@ def main():
     end_date = WINTER_END if do_full_winter else today
 
     label = "WINTER COMPLETA" if do_full_winter else "OGGI"
-    log(f"[START] Monitoraggio Ryanair QSR ({label}) - {
+    log(f"[START] Monitoraggio Ryanair QSR ({label}) - {ts_str}")
