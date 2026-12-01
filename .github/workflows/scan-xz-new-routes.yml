@@ -1,23 +1,12 @@
-name: Scansione Nuove Rotte Aeroitalia
+name: Indagine Forense Profonda Aeroitalia
 
 on:
   workflow_dispatch:
-    inputs:
-      summer_start:
-        description: "Inizio Summer (YYYY-MM-DD)"
-        required: true
-        default: "2027-03-28"
-        type: string
-      summer_end:
-        description: "Fine Summer (YYYY-MM-DD)"
-        required: true
-        default: "2027-10-30"
-        type: string
 
 jobs:
-  scan-new-routes:
+  deep-forensic:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -31,9 +20,7 @@ jobs:
       - name: Install dependencies
         run: pip install requests gspread google-auth
 
-      - name: Run scan_xz_new_routes.py
+      - name: Run deep_forensic_xz.py
         env:
           GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
-          SUMMER_START: ${{ github.event.inputs.summer_start }}
-          SUMMER_END: ${{ github.event.inputs.summer_end }}
-        run: python -u scan_xz_new_routes.py
+        run: python -u deep_forensic_xz.py
