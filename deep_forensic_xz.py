@@ -94,220 +94,165 @@ def get_spreadsheet():
     return gspread.authorize(creds).open(SHEET_NAME)
 
 
-def extract_pairs_recursive(node, pairs_out, codes_out):
-    """Estrae tutte le coppie origine-destinazione da qualsiasi JSON BFF."""
-    if isinstance(node, dict):
-        o = (
-            node.get("origin")
-            or node.get("originCode")
-            or node.get("departureStation")
-            or node.get("from")
-            or node.get("code")
-        )
-        dests = (
-            node.get("destinations")
-            or node.get("arrivalStations")
-            or node.get("routes")
-            or node.get("to")
-        )
-        if isinstance(o, str) and len(o.strip()) == 3 and o.strip().isalpha():
-            o_u = o.strip().upper()
-            if o_u not in INTERLINE_HUBS:
-                codes_out.add(o_u)
-                if isinstance(dests, list):
-                    for d_item in dests:
-                        d_code = None
-                        if isinstance(d_item, str) and len(d_item.strip()) == 3:
-                            d_code = d_item.strip().upper()
-                        elif isinstance(d_item, dict):
-                            cand = (
-                                d_item.get("code")
-                                or d_item.get("destination")
-                                or d_item.get("stationCode")
-                                or d_item.get("iata")
-                            )
-                            if isinstance(cand, str) and len(cand.strip()) == 3:
-                                d_code = cand.strip().upper()
-                        if d_code and d_code not in INTERLINE_HUBS and d_code != o_u:
-                            pairs_out.add((o_u, d_code))
-
-        # Controlla anche coppie piatte {origin: X, destination: Y}
-        d_single = (
-            node.get("destination")
-            or node.get("destinationCode")
-            or node.get("arrivalStation")
-            or node.get("travelLocationCode")
-        )
-        if (
-            isinstance(o, str)
-            and isinstance(d_single, str)
-            and len(o.strip()) == 3
-            and len(d_single.strip()) == 3
-        ):
-            o_u, d_u = o.strip().upper(), d_single.strip().upper()
-            if o_u not in INTERLINE_HUBS and d_u not in INTERLINE_HUBS:
-                pairs_out.add((o_u, d_u))
-
-        for v in node.values():
-            extract_pairs_recursive(v, pairs_out, codes_out)
+def collect_iata_codes(node, out_set):
+    if isinstance(node, str):
+        s = node.strip().upper()
+        if len(s) == 3 and s.isalpha() and s not in INTERLINE_HUBS and s != "EUR":
+            out_set.add(s)
     elif isinstance(node, list):
         for item in node:
-            extract_pairs_recursive(item, pairs_out, codes_out)
-
-
-def step1_inspect_search_mask_and_bff(sess):
-    """Interroga searchMask e tutti gli endpoint ClientConfigurations BFF."""
-    log("=== 1. ISPEZIONE SEARCHMASK & CLIENT CONFIGURATIONS BFF ===")
-    bff_endpoints = [
-        ("POST", f"{BASE_MOBILE}/ClientConfigurations/v2/searchMask", {}),
-        ("GET", f"{BASE_MOBILE}/ClientConfigurations/v2/searchMask", None),
-        ("POST", f"{BASE_MOBILE}/ClientConfigurations/v1/searchMask", {}),
-        ("GET", f"{BASE_MOBILE}/ClientConfigurations/v1/destinations", None),
-        ("GET", f"{BASE_MOBILE}/ClientConfigurations/v2/destinations", None),
-        ("GET", f"{BASE_MOBILE}/ClientConfigurations/v1/routes", None),
-        ("GET", f"{BASE_MOBILE}/ClientConfigurations/v2/routes", None),
-        ("GET", f"{BASE_MOBILE}/ClientConfigurations/v1/airports", None),
-        ("GET", f"{BASE_MOBILE}/ClientConfigurations/v2/airports", None),
-    ]
-
-    mask_pairs = set()
-    mask_codes = set()
-    raw_samples = []
-
-    for method, url, body in bff_endpoints:
-        try:
-            if method == "POST":
-                r = sess.post(url, json=body, timeout=12)
-            else:
-                r = sess.get(url, timeout=12)
-            short_u = url.split("mobileappprod-api")[-1]
-            log(f"   [{method}] {short_u} -> HTTP {r.status_code} ({len(r.text)} B)")
-            if r.status_code == 200 and len(r.text) > 10:
-                raw_samples.append((short_u, r.text[:400]))
-                try:
-                    data = r.json()
-                    extract_pairs_recursive(data, mask_pairs, mask_codes)
-                except Exception:
-                    pass
-        except Exception as e:
-            log(f"   [ERR] {url}: {e}")
-
-    log(f"   Scali estratti da searchMask: {sorted(mask_codes)}")
-    log(f"   Coppie estratti da searchMask: {len(mask_pairs)}")
-    for o, d in sorted(mask_pairs):
-        if o in FOCUS_CODES or d in FOCUS_CODES:
-            log(f"   [SEARCHMASK HIT] {o} -> {d}")
-
-    return sorted(mask_pairs), sorted(mask_codes), raw_samples
-
-
-def step2_inspect_public_website_cms():
-    """Legge www.aeroitalia.com, sitemap.xml e JSON interni del sito."""
-    log("\n=== 2. SCANSIONE CMS, SITEMAP & ROTTE SU WWW.AEROITALIA.COM ===")
-    web = requests.Session()
-    web.headers.update({
-        "user-agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/131.0.0.0 Safari/537.36"
-        ),
-        "accept-language": "it-IT,it;q=0.9,en;q=0.8",
-    })
-
-    urls_to_check = [
-        "https://www.aeroitalia.com/",
-        "https://www.aeroitalia.com/sitemap.xml",
-        "https://www.aeroitalia.com/sitemap_index.xml",
-        "https://www.aeroitalia.com/robots.txt",
-        "https://www.aeroitalia.com/it/destinazioni",
-        "https://www.aeroitalia.com/en/destinations",
-    ]
-    cms_hits = []
-    seen_hits = set()
-
-    for u in urls_to_check:
-        try:
-            r = web.get(u, timeout=12)
-            log(f"   [WEB] {u} -> HTTP {r.status_code} ({len(r.text)} B)")
-            if r.status_code != 200:
+            collect_iata_codes(item, out_set)
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            if k in ("currencyCode", "countryCode", "cultureCode", "language"):
                 continue
-            txt = r.text
+            collect_iata_codes(v, out_set)
 
-            # Cerca slug rotte o citta negli URL / JSON della pagina
-            for pattern in (
-                r"https?://www\.aeroitalia\.com/[^\s\"'<>]+",
-                r'"(?:slug|url|path|route|destination|origin)"\s*:\s*"([^"]+)"',
+
+def parse_search_mask_any_schema(data):
+    """Decodifica qualsiasi struttura JSON restituita da searchMask (51 KB)."""
+    pairs = set()
+
+    def walk(node):
+        if isinstance(node, dict):
+            # Caso 1: mappa diretta {"QSR": ["LIN", "MXP", ...]}
+            for k, v in node.items():
+                ku = str(k).strip().upper()
+                if len(ku) == 3 and ku.isalpha() and ku not in INTERLINE_HUBS:
+                    if isinstance(v, (list, dict)):
+                        dest_codes = set()
+                        collect_iata_codes(v, dest_codes)
+                        for dc in dest_codes:
+                            if dc != ku:
+                                pairs.add((ku, dc))
+
+            # Caso 2: oggetto stazione con codice + liste/sotto-oggetti collegati
+            orig_cand = None
+            for key_name in (
+                "stationCode", "origin", "originCode", "code", "iata", "airportCode"
             ):
-                for m in re.findall(pattern, txt, re.I):
-                    low = m.lower()
-                    if any(
-                        kw in low
-                        for kw in (
-                            "salerno", "qsr", "madrid", "mad", "praga", "prg",
-                            "prague", "atene", "athena", "ath", "londra",
-                            "london", "stn", "lgw", "lhr", "bucarest", "otp",
-                            "bacau", "bcm", "volo", "voli", "flight", "destin",
-                        )
+                val = node.get(key_name)
+                if isinstance(val, str) and len(val.strip()) == 3 and val.strip().isalpha():
+                    orig_cand = val.strip().upper()
+                    break
+
+            if orig_cand and orig_cand not in INTERLINE_HUBS:
+                for k, v in node.items():
+                    if k in (
+                        "stationCode", "origin", "originCode", "code",
+                        "iata", "airportCode", "currencyCode", "countryCode",
+                        "cityCode", "macCode", "timeZoneCode",
                     ):
-                        clean = m[:120]
-                        if clean not in seen_hits:
-                            seen_hits.add(clean)
-                            cms_hits.append([u.replace("https://www.aeroitalia.com", ""), clean])
-        except Exception as e:
-            log(f"   [WARN web] {u}: {e}")
+                        continue
+                    if isinstance(v, (list, dict)):
+                        dest_codes = set()
+                        collect_iata_codes(v, dest_codes)
+                        for dc in dest_codes:
+                            if dc != orig_cand:
+                                pairs.add((orig_cand, dc))
 
-    for src, val in cms_hits[:40]:
-        log(f"   [CMS HIT] {src} -> {val}")
-    return cms_hits
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
 
-
-def step3_deep_resources_traces(sess):
-    """Cerca tracce residue di QSR/MAD/PRG/STN in ssrs, fees, stations e markets."""
-    log("\n=== 3. TRACCE RESIDUE IN SSRS (47KB), FEES (128KB) E STATIONS ===")
-    resource_traces = []
-
-    for ep in (
-        "/nsk/v1/resources/ssrs",
-        "/nsk/v1/resources/fees",
-        "/nsk/v1/resources/bundles",
-        "/nsk/v1/settings/booking",
-    ):
-        try:
-            r = sess.get(f"{BASE_DOTREZ}{ep}", timeout=12)
-            if r.status_code != 200:
-                continue
-            txt = r.text
-            for code in sorted(FOCUS_CODES):
-                # Cerca il codice IATA come valore JSON esatto
-                matches = re.findall(rf'.{{0,45}}"{code}".{{0,45}}', txt)
-                if matches:
-                    snip = matches[0].replace("\n", " ").strip()
-                    resource_traces.append([ep, code, len(matches), snip])
-                    log(f"   [TRACE {ep}] {code} ({len(matches)} occorrenze): {snip[:90]}")
-        except Exception as e:
-            log(f"   [WARN {ep}] {e}")
-
-    # Confronta i campi completi delle stazioni QSR, MAD, PRG, ATH, STN, LGW
-    try:
-        r_st = sess.get(f"{BASE_DOTREZ}/nsk/v1/resources/stations", timeout=15)
-        if r_st.status_code == 200:
-            raw = r_st.json()
-            items = raw.get("data") if isinstance(raw, dict) else raw
-            for it in items or []:
-                if not isinstance(it, dict):
-                    continue
-                c = str(it.get("stationCode") or it.get("code") or "").upper()
-                if c in ("QSR", "MAD", "PRG", "ATH", "OTP", "STN", "LGW", "LHR"):
-                    log(f"   [STATION RAW {c}] {json.dumps(it, ensure_ascii=False)}")
-    except Exception:
-        pass
-
-    return resource_traces
+    walk(data)
+    return sorted(pairs)
 
 
-def step4_lowfare_v3_criteria(sess):
-    """Chiama /nsk/v3/availability/lowfare con il blocco criteria richiesto."""
-    log("\n=== 4. TEST /nsk/v3/availability/lowfare CON SCHEMA CRITERIA ===")
+def step1_decode_search_mask(sess):
+    log("=== 1. DECODIFICA COMPLETA SEARCHMASK (51 KB) ===")
+    url = f"{BASE_MOBILE}/ClientConfigurations/v2/searchMask"
+    r = sess.post(url, json={}, timeout=15)
+    log(f"[POST] searchMask -> HTTP {r.status_code} ({len(r.text)} B)")
+    if r.status_code != 200:
+        return []
+
+    raw_txt = r.text
+    # Stampa un campione intorno a QSR e MAD per vedere lo schema esatto
+    for target in ("QSR", "MAD", "PRG"):
+        m = re.search(rf'.{{0,120}}"{target}".{{0,220}}', raw_txt)
+        if m:
+            snip = m.group(0).replace("\n", " ")
+            log(f"   [SCHEMA {target}] {snip}")
+
+    data = r.json()
+    pairs = parse_search_mask_any_schema(data)
+    log(f"Totale coppie estratte da searchMask: {len(pairs)}")
+
+    for o, d in pairs:
+        if o in FOCUS_CODES or d in FOCUS_CODES:
+            log(f"   [SEARCHMASK] {o} -> {d}")
+    return pairs
+
+
+def step2_audit_manually_edited_inactive_stations(sess):
+    """Trova tutte le stazioni inActive=True toccate manualmente (come STN)."""
+    log("\n=== 2. AUDIT STAZIONI INACTIVE=TRUE MODIFICATE DA AEROITALIA ===")
+    r = sess.get(f"{BASE_DOTREZ}/nsk/v1/resources/stations", timeout=15)
+    edited_inactive = []
+    if r.status_code != 200:
+        return edited_inactive
+
+    raw = r.json()
+    items = raw.get("data") if isinstance(raw, dict) else raw
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
+        if it.get("inActive") is not True:
+            continue
+        code = str(it.get("stationCode") or "").upper()
+        if len(code) != 3 or code in INTERLINE_HUBS:
+            continue
+        name = str(it.get("shortName") or "")
+        curr = str(it.get("currencyCode") or "")
+        cult = str(it.get("cultureCode") or "")
+        cls = str(it.get("class") or "").strip()
+        loc = it.get("locationDetails") or {}
+        cc = str(loc.get("countryCode") or "")
+
+        # Criteri di modifica manuale: nome italiano (Londra-, ecc.), valuta EUR fuori Eurozona, o class/culture custom
+        is_edited = (
+            "londra" in name.lower()
+            or "praga" in name.lower()
+            or "atena" in name.lower()
+            or (cc == "GB" and curr == "EUR")
+            or cult == "it-IT"
+            or (cls and cls not in ("", "\u0000"))
+        )
+        if is_edited:
+            edited_inactive.append([code, name, cc, curr, cult, cls])
+            log(
+                f"   [EDITED INACTIVE] {code} ({name}) | cc={cc} | "
+                f"curr={curr} | cult={cult} | class={cls}"
+            )
+    return edited_inactive
+
+
+def walk_v3_dates(node, out_list):
+    if isinstance(node, dict):
+        dt = node.get("departureDate") or node.get("date")
+        if isinstance(dt, str) and len(dt) >= 10:
+            price = (
+                node.get("fareAmount")
+                or node.get("price")
+                or node.get("totalAmount")
+                or 0
+            )
+            no_fl = node.get("noFlights")
+            if no_fl is False or (isinstance(price, (int, float)) and price > 0):
+                out_list.append((dt[:10], price))
+        for v in node.values():
+            walk_v3_dates(v, out_list)
+    elif isinstance(node, list):
+        for item in node:
+            walk_v3_dates(item, out_list)
+
+
+def step3_lowfare_v3_flat_criteria(sess):
+    """Chiama /nsk/v3/availability/lowfare con originStationCodes flat in criteria."""
+    log("\n=== 3. TEST /nsk/v3/availability/lowfare (CRITERIA FLAT) ===")
     url = f"{BASE_DOTREZ}/nsk/v3/availability/lowfare"
     test_pairs = [
         ("QSR", "GOA"), ("QSR", "LIN"), ("QSR", "MXP"), ("QSR", "TRN"),
@@ -316,20 +261,16 @@ def step4_lowfare_v3_criteria(sess):
         ("FCO", "MAD"), ("FCO", "PRG"), ("FCO", "ATH"), ("FCO", "OTP"),
         ("CIY", "PRG"), ("CIY", "MAD"), ("BGY", "FOG"), ("BGY", "CIY"),
     ]
-    v3_hits = []
+    v3_rows = []
 
     for idx, (o, d) in enumerate(test_pairs):
         payload = {
             "criteria": [
                 {
-                    "stations": {
-                        "originStationCodes": [o],
-                        "destinationStationCodes": [d],
-                    },
-                    "dates": {
-                        "beginDate": "2027-04-01",
-                        "endDate": "2027-07-31",
-                    },
+                    "originStationCodes": [o],
+                    "destinationStationCodes": [d],
+                    "beginDate": "2027-04-01",
+                    "endDate": "2027-07-31",
                 }
             ],
             "passengers": {"types": [{"type": "ADT", "count": 1}]},
@@ -338,19 +279,21 @@ def step4_lowfare_v3_criteria(sess):
         try:
             r = sess.post(url, json=payload, timeout=10)
             if idx == 0:
-                log(f"   [DEBUG V3 QSR-GOA] HTTP {r.status_code} | {r.text[:220]}")
-            if r.status_code == 200 and '"departureDate"' in r.text:
-                v3_hits.append([f"{o}-{d}", "2027-04 -> 2027-07", r.text[:160]])
-                log(f"   [V3 LOWFARE HIT] {o}-{d}")
+                log(f"   [DEBUG V3 QSR-GOA] HTTP {r.status_code} | {r.text[:260]}")
+            if r.status_code == 200:
+                hits = []
+                walk_v3_dates(r.json(), hits)
+                if hits:
+                    dts = sorted({h[0] for h in hits})
+                    v3_rows.append([f"{o}-{d}", len(dts), dts[0], dts[-1]])
+                    log(f"   [V3 HIT] {o}-{d}: {len(dts)} gg ({dts[0]} -> {dts[-1]})")
         except Exception:
             pass
 
-    return v3_hits
+    return v3_rows
 
 
-def write_traces_sheet(
-    spreadsheet, ts_str, mask_pairs, mask_codes, cms_hits, resource_traces, v3_hits
-):
+def write_traces_sheet(spreadsheet, ts_str, mask_pairs, edited_inactive, v3_rows):
     if spreadsheet is None:
         log("[INFO] GOOGLE_CREDENTIALS_JSON non impostato.")
         return
@@ -358,7 +301,7 @@ def write_traces_sheet(
     try:
         ws = spreadsheet.worksheet(TRACE_TAB)
     except gspread.WorksheetNotFound:
-        ws = spreadsheet.add_worksheet(title=TRACE_TAB, rows=800, cols=6)
+        ws = spreadsheet.add_worksheet(title=TRACE_TAB, rows=1200, cols=6)
 
     def pad(row):
         r = list(row)
@@ -367,38 +310,37 @@ def write_traces_sheet(
         return r[:6]
 
     qsr_mask = [f"{o}-{d}" for (o, d) in mask_pairs if "QSR" in (o, d)]
-    qsr_traces = [t for t in resource_traces if t[1] == "QSR"]
+    qsr_v3 = [r for r in v3_rows if "QSR" in r[0]]
 
     mat = [
-        pad([f"1. QSR - TRACCE RESIDUE CARICAMENTO ({ts_str})"]),
-        pad(["Fonte", "Dettaglio", "Valore"]),
-        pad(["SearchMask_QSR", ", ".join(qsr_mask) or "Nessuna coppia QSR in searchMask"]),
+        pad([f"1. QSR - DATI ESTRATTI DA SEARCHMASK & LOWFARE V3 ({ts_str})"]),
+        pad(["Fonte", "Dettaglio", "Valore_1", "Valore_2"]),
+        pad([
+            "SearchMask_QSR",
+            f"{len(qsr_mask)} rotte configurate",
+            ", ".join(qsr_mask) or "Nessuna",
+        ]),
     ]
-    for qt in qsr_traces:
-        mat.append(pad(["Risorsa_DotRez", qt[0], qt[3]]))
+    for qv in qsr_v3:
+        mat.append(pad(["LowFare_V3", qv[0], f"{qv[1]} giorni", f"{qv[2]} -> {qv[3]}"]))
 
-    mat.extend([pad([]), pad(["2. TUTTE LE COPPIE ESTRATTE DA SEARCHMASK BFF"])])
+    mat.extend([pad([]), pad(["2. TUTTE LE COPPIE ESTRATTE DA SEARCHMASK BFF (51 KB)"])])
     mat.append(pad(["Origine", "Destinazione", "Focus_Target"]))
     for o, d in mask_pairs:
         flag = "TARGET" if (o in FOCUS_CODES or d in FOCUS_CODES) else ""
         mat.append(pad([o, d, flag]))
     if not mask_pairs:
-        mat.append(pad(["Nessuna coppia estratta da searchMask", ", ".join(mask_codes), ""]))
+        mat.append(pad(["Nessuna coppia estratta", "-", "-"]))
 
-    mat.extend([pad([]), pad(["3. TRACCE IN SSRS / FEES / BUNDLES / SETTINGS"])])
-    mat.append(pad(["Endpoint", "Codice_IATA", "Occorrenze", "Contesto_JSON"]))
-    for rt in (resource_traces or [["Nessuna traccia extra", "-", 0, "-"]]):
-        mat.append(pad(rt))
+    mat.extend([pad([]), pad(["3. STAZIONI INACTIVE=TRUE MODIFICATE MANUALMENTE (ES. STN)"])])
+    mat.append(pad(["IATA", "Nome_Sito", "Paese", "Valuta", "Culture", "Class"]))
+    for ei in (edited_inactive or [["Nessuna stazione inactive modificata"]]):
+        mat.append(pad(ei))
 
-    mat.extend([pad([]), pad(["4. ROTTE / URL ESTRATTI DA WWW.AEROITALIA.COM (CMS/SITEMAP)"])])
-    mat.append(pad(["Pagina_Sorgente", "URL_o_Slug_Trovato"]))
-    for ch in (cms_hits or [["Nessun match CMS", "-"]]):
-        mat.append(pad(ch))
-
-    mat.extend([pad([]), pad(["5. RISULTATI LOWFARE V3 (SCHEMA CRITERIA)"])])
-    mat.append(pad(["Rotta", "Finestra", "Risposta"]))
-    for vh in (v3_hits or [["Nessun hit extra su v3", "-", "-"]]):
-        mat.append(pad(vh))
+    mat.extend([pad([]), pad(["4. RISULTATI LOWFARE V3 (APR - LUG 2027)"])])
+    mat.append(pad(["Rotta", "Giorni_Trovati", "Prima_Data", "Ultima_Data"]))
+    for vr in (v3_rows or [["Nessun hit extra su v3", 0, "-", "-"]]):
+        mat.append(pad(vr))
 
     ws.clear()
     if len(mat) > ws.row_count:
@@ -419,19 +361,16 @@ def main():
     log(f"[OK] Token ottenuto ({ts_str})\n")
 
     spreadsheet = get_spreadsheet()
-    mask_pairs, mask_codes, _ = step1_inspect_search_mask_and_bff(sess)
-    cms_hits = step2_inspect_public_website_cms()
-    resource_traces = step3_deep_resources_traces(sess)
-    v3_hits = step4_lowfare_v3_criteria(sess)
+    mask_pairs = step1_decode_search_mask(sess)
+    edited_inactive = step2_audit_manually_edited_inactive_stations(sess)
+    v3_rows = step3_lowfare_v3_flat_criteria(sess)
 
     write_traces_sheet(
         spreadsheet,
         ts_str,
         mask_pairs,
-        mask_codes,
-        cms_hits,
-        resource_traces,
-        v3_hits,
+        edited_inactive,
+        v3_rows,
     )
 
 
