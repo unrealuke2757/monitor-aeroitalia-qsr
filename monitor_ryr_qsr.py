@@ -88,7 +88,7 @@ def click_if_visible(page, selectors, timeout=3000):
     return False
 
 
-def get_or_create_tab(spreadsheet, title, cols=10):
+def get_or_create_tab(spreadsheet, title, cols=11):
     try:
         return spreadsheet.worksheet(title)
     except gspread.WorksheetNotFound:
@@ -103,8 +103,10 @@ def load_existing_ryr(ws):
     for r in rows[1:]:
         if len(r) < 10 or not r[0]:
             continue
+        if len(r) == 10:
+            r = r[:4] + [""] + r[4:]  # compatibilità con vecchie righe senza STA
         key = (r[0], r[2])  # (Data_Volo, Rotta)
-        db[key] = r[:10]
+        db[key] = r[:11]
     return db
 
 
@@ -114,6 +116,7 @@ def write_ryr_tab(spreadsheet, ws, db):
         "Mese",
         "Rotta",
         "STD",
+        "STA",
         "Aereo",
         "Capacity",
         "Occupati",
@@ -125,23 +128,25 @@ def write_ryr_tab(spreadsheet, ws, db):
     matrix = [headers] + sorted_rows
 
     ws.clear()
+    if ws.col_count < 11:
+        ws.add_cols(11 - ws.col_count)
     if len(matrix) > ws.row_count:
         ws.add_rows(len(matrix) - ws.row_count + 100)
 
-    ws.update(values=matrix, range_name=f"A1:J{len(matrix)}", value_input_option="USER_ENTERED")
-    ws.format("A1:J1", {
+    ws.update(values=matrix, range_name=f"A1:K{len(matrix)}", value_input_option="USER_ENTERED")
+    ws.format("A1:K1", {
         "backgroundColor": {"red": 0.05, "green": 0.21, "blue": 0.55},
         "textFormat": {"foregroundColor": {"red": 1.0, "green": 1.0, "blue": 1.0}, "bold": True},
         "horizontalAlignment": "CENTER",
     })
-    ws.format(f"A2:J{len(matrix)}", {"horizontalAlignment": "CENTER"})
+    ws.format(f"A2:K{len(matrix)}", {"horizontalAlignment": "CENTER"})
     ws.freeze(rows=1)
-    ws.set_basic_filter(f"A1:J{len(matrix)}")
+    ws.set_basic_filter(f"A1:K{len(matrix)}")
 
     spreadsheet.batch_update({
         "requests": [{
             "autoResizeDimensions": {
-                "dimensions": {"sheetId": ws.id, "dimension": "COLUMNS", "startIndex": 0, "endIndex": 10}
+                "dimensions": {"sheetId": ws.id, "dimension": "COLUMNS", "startIndex": 0, "endIndex": 11}
             }
         }]
     })
@@ -174,6 +179,7 @@ def scrape_route(browser, origin, dest, date_out):
         "route": route,
         "fdate": date_out,
         "std": "",
+        "sta": "",
         "model": "",
         "capacity": None,
         "occupied": None,
@@ -225,8 +231,10 @@ def scrape_route(browser, origin, dest, date_out):
         try:
             card_text = flight_card.inner_text()
             times = re.findall(r"\b([0-2]\d:[0-5]\d)\b", card_text)
-            if times:
+            if len(times) >= 1:
                 result["std"] = times[0]
+            if len(times) >= 2:
+                result["sta"] = times[1]
         except Exception:
             pass
 
@@ -289,7 +297,7 @@ def scrape_route(browser, origin, dest, date_out):
         result["capacity"] = cap
         result["occupied"] = occ
         result["available"] = avail
-        log(f"[OK] {route} {date_out} STD={result['std']} | {occ}/{cap} (Liberi={avail})")
+        log(f"[OK] {route} {date_out} {result['std']}->{result['sta']} | {occ}/{cap} (Liberi={avail})")
         return result
 
     except Exception as e:
@@ -318,10 +326,9 @@ def main():
     spreadsheet = gspread.authorize(
         Credentials.from_service_account_info(creds_json, scopes=scopes)
     ).open(SHEET_NAME)
-    ws = get_or_create_tab(spreadsheet, TAB_NAME, cols=10)
+    ws = get_or_create_tab(spreadsheet, TAB_NAME, cols=11)
     db = load_existing_ryr(ws)
 
-    # Costruisce la coda alternando QSR-BGY e BGY-QSR giorno per giorno
     tasks_by_date = {}
     for origin, dest in RYR_ROUTES:
         op_dates = get_operating_dates(origin, dest, today, end_date)
@@ -357,6 +364,7 @@ def main():
                     res["fdate"][:7],
                     res["route"],
                     res["std"],
+                    res["sta"],
                     res["model"] or "73Q",
                     cap,
                     occ,
@@ -366,7 +374,6 @@ def main():
                 ]
                 updated += 1
 
-                # Salvataggio progressivo ogni 6 voli trovati
                 if updated % 6 == 0:
                     write_ryr_tab(spreadsheet, ws, db)
                     log(f"[SAVE] Salvataggio intermedio ({updated} voli aggiornati, {idx}/{len(tasks)} controllati)")
