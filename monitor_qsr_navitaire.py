@@ -12,7 +12,10 @@ from google.oauth2.service_account import Credentials
 # --- CONFIGURAZIONE ---
 SUB_KEY = "67d318c9d50e453f93860a7600bcb910"
 BASE_DOTREZ = "https://aeroitalia-gateway.azure-api.net/dotrezprod/api"
-ANON_TOKEN_URL = "https://aeroitalia-gateway.azure-api.net/mobileappprod-api/api/user/v1/website/anonymousToken"
+ANON_TOKEN_URL = (
+    "https://aeroitalia-gateway.azure-api.net"
+    "/mobileappprod-api/api/user/v1/website/anonymousToken"
+)
 
 ROUTES = [
     ("QSR", "LIN"),
@@ -40,7 +43,11 @@ def base_headers(token=None):
         "ocp-apim-subscription-key": SUB_KEY,
         "content-type": "application/json",
         "accept": "*/*",
-        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "user-agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
         "origin": "https://book.aeroitalia.com",
         "referer": "https://book.aeroitalia.com/",
     }
@@ -51,18 +58,32 @@ def base_headers(token=None):
 
 def get_dotrez_token():
     for path in ("/nsk/v1/token", "/nsk/v2/token"):
-        r = requests.post(f"{BASE_DOTREZ}{path}", headers=base_headers(), json={}, timeout=20)
+        r = requests.post(
+            f"{BASE_DOTREZ}{path}",
+            headers=base_headers(),
+            json={},
+            timeout=20,
+        )
         if r.status_code in (200, 201):
             d = r.json()
             tok = d.get("data", {}).get("token") or d.get("token")
             if tok:
                 return tok
 
-    r_anon = requests.post(ANON_TOKEN_URL, headers=base_headers(), json={}, timeout=20)
+    r_anon = requests.post(
+        ANON_TOKEN_URL,
+        headers=base_headers(),
+        json={},
+        timeout=20,
+    )
     if r_anon.ok:
         d = r_anon.json()
         for k in ("dotrezToken", "nskToken", "accessToken", "token"):
-            val = d.get(k) or (d.get("data", {}).get(k) if isinstance(d.get("data"), dict) else None)
+            val = d.get(k) or (
+                d.get("data", {}).get(k)
+                if isinstance(d.get("data"), dict)
+                else None
+            )
             if val:
                 return val
 
@@ -80,7 +101,12 @@ def search_availability(token, origin, dest, flight_date):
         "taxesAndFees": 2,
     }
     try:
-        r = requests.post(url, headers=base_headers(token), json=payload, timeout=20)
+        r = requests.post(
+            url,
+            headers=base_headers(token),
+            json=payload,
+            timeout=20,
+        )
         if r.status_code == 200:
             return r.json()
     except Exception:
@@ -134,7 +160,9 @@ def extract_flights(avail_json, route, fdate):
             elif node.get("flightNumber"):
                 new_ctx["flight_number"] = str(node["flightNumber"])
 
-            if "sold" in node and any(k in node for k in ("capacity", "lid", "available")):
+            if "sold" in node and any(
+                k in node for k in ("capacity", "lid", "available")
+            ):
                 std_raw = new_ctx.get("std", "")
                 std_clean = std_raw[11:16] if len(std_raw) >= 16 else std_raw
                 sta_raw = new_ctx.get("sta", "")
@@ -147,7 +175,9 @@ def extract_flights(avail_json, route, fdate):
                     "std_raw": std_raw,
                     "std": std_clean,
                     "sta": sta_clean,
-                    "capacity": int(node.get("capacity") or node.get("lid") or 189),
+                    "capacity": int(
+                        node.get("capacity") or node.get("lid") or 189
+                    ),
                     "sold": int(node.get("sold", 0)),
                     "journey_key": new_ctx.get("journey_key"),
                     "fare_key": new_ctx.get("fare_key"),
@@ -167,9 +197,13 @@ def extract_flights(avail_json, route, fdate):
 def minutes_to_departure(std_raw, fdate, std_hhmm, now_rome):
     try:
         if std_raw and len(std_raw) >= 16:
-            dt = datetime.fromisoformat(std_raw.replace("Z", "")).replace(tzinfo=ROME_TZ)
+            dt = datetime.fromisoformat(
+                std_raw.replace("Z", "")
+            ).replace(tzinfo=ROME_TZ)
         elif fdate and std_hhmm:
-            dt = datetime.fromisoformat(f"{fdate}T{std_hhmm}:00").replace(tzinfo=ROME_TZ)
+            dt = datetime.fromisoformat(
+                f"{fdate}T{std_hhmm}:00"
+            ).replace(tzinfo=ROME_TZ)
         else:
             return None
         return (dt - now_rome).total_seconds() / 60
@@ -185,12 +219,18 @@ def get_checked_in_from_seatmap(journey_key, fare_key):
         gql_payload = {
             "query": (
                 "mutation sellTrip($sellTripRequest: Input_TripSellRequest) {"
-                " tripAddv4(request: $sellTripRequest) { journeys { journeyKey } } }"
+                " tripAddv4(request: $sellTripRequest) {"
+                " journeys { journeyKey } } }"
             ),
             "variables": {
                 "sellTripRequest": {
                     "preventOverlap": True,
-                    "keys": [{"journeyKey": journey_key, "fareAvailabilityKey": fare_key}],
+                    "keys": [
+                        {
+                            "journeyKey": journey_key,
+                            "fareAvailabilityKey": fare_key,
+                        }
+                    ],
                     "currencyCode": "EUR",
                     "passengers": {"types": [{"count": 1, "type": "ADT"}]},
                     "infantCount": 0,
@@ -207,8 +247,16 @@ def get_checked_in_from_seatmap(journey_key, fare_key):
             return None
 
         sm_json = None
-        for path in ("/nsk/v3/booking/seatmaps", "/nsk/v4/booking/seatmaps", "/nsk/v1/booking/seatmaps"):
-            r_sm = requests.get(f"{BASE_DOTREZ}{path}", headers=base_headers(tok), timeout=25)
+        for path in (
+            "/nsk/v3/booking/seatmaps",
+            "/nsk/v4/booking/seatmaps",
+            "/nsk/v1/booking/seatmaps",
+        ):
+            r_sm = requests.get(
+                f"{BASE_DOTREZ}{path}",
+                headers=base_headers(tok),
+                timeout=25,
+            )
             if r_sm.status_code == 200:
                 sm_json = r_sm.json()
                 break
@@ -268,6 +316,11 @@ def load_existing_flights(ws):
             r = r[:3] + [""] + r[3:]
 
         key = (r[0], r[4], r[5])  # (Data_Volo, Rotta, Volo)
+        chk_val = (
+            safe_int(r[12], None)
+            if str(r[12]).strip() != ""
+            else None
+        )
         db[key] = {
             "fdate": r[0],
             "month": r[1],
@@ -278,7 +331,7 @@ def load_existing_flights(ws):
             "capacity": safe_int(r[6]),
             "sold_ieri": safe_int(r[7]),
             "sold_oggi": safe_int(r[8]),
-            "checked_in": safe_int(r[12], None) if str(r[12]).strip() != "" else None,
+            "checked_in": chk_val,
             "last_update": r[15],
         }
     return db
@@ -304,34 +357,78 @@ def aggregate_group(flights_list):
     no_show = (tot_sold_chk - tot_chk) if n_chk else ""
 
     return [
-        n_voli, cap, sold_ieri, sold_oggi, delta_sold,
-        lf_oggi, delta_lf, n_chk, tot_chk if n_chk else "", lf_chk, no_show
+        n_voli,
+        cap,
+        sold_ieri,
+        sold_oggi,
+        delta_sold,
+        lf_oggi,
+        delta_lf,
+        n_chk,
+        tot_chk if n_chk else "",
+        lf_chk,
+        no_show,
     ]
 
 
 def write_winter_tab(spreadsheet, ws, db):
     headers = [
-        "Data_Volo", "Mese", "STD", "STA", "Rotta", "Volo", "Capacity",
-        "Sold_Ieri", "Sold_Oggi", "Delta_Sold", "LF_Sold_%", "Delta_LF_%",
-        "Checked_In", "LF_Checkin_%", "No_Show", "Ultimo_Aggiornamento"
+        "Data_Volo",
+        "Mese",
+        "STD",
+        "STA",
+        "Rotta",
+        "Volo",
+        "Capacity",
+        "Sold_Ieri",
+        "Sold_Oggi",
+        "Delta_Sold",
+        "LF_Sold_%",
+        "Delta_LF_%",
+        "Checked_In",
+        "LF_Checkin_%",
+        "No_Show",
+        "Ultimo_Aggiornamento",
     ]
-    sorted_items = sorted(db.values(), key=lambda x: (x["fdate"], x["route"], x["std"]))
+    sorted_items = sorted(
+        db.values(),
+        key=lambda x: (x["fdate"], x["route"], x["std"]),
+    )
 
     matrix = [headers]
     for f in sorted_items:
-        cap, s_ieri, s_oggi = f["capacity"], f["sold_ieri"], f["sold_oggi"]
+        cap = f["capacity"]
+        s_ieri = f["sold_ieri"]
+        s_oggi = f["sold_oggi"]
         delta_s = s_oggi - s_ieri
         lf_ieri = round((s_ieri / cap) * 100, 1) if cap else 0.0
         lf_oggi = round((s_oggi / cap) * 100, 1) if cap else 0.0
         delta_lf = round(lf_oggi - lf_ieri, 1)
         chk = f["checked_in"]
-        lf_chk = round((chk / cap) * 100, 1) if (chk is not None and cap) else ""
+        lf_chk = (
+            round((chk / cap) * 100, 1)
+            if (chk is not None and cap)
+            else ""
+        )
         no_show = (s_oggi - chk) if chk is not None else ""
 
         matrix.append([
-            f["fdate"], f["month"], f["std"], f.get("sta", ""), f["route"], f["flight_number"], cap,
-            s_ieri, s_oggi, delta_s, lf_oggi, delta_lf,
-            chk if chk is not None else "", lf_chk, no_show, f["last_update"]
+            f["fdate"],
+            f["month"],
+            f["std"],
+            f.get("sta", ""),
+            f["route"],
+            f["flight_number"],
+            cap,
+            s_ieri,
+            s_oggi,
+            delta_s,
+            lf_oggi,
+            delta_lf,
+            chk if chk is not None else "",
+            lf_chk,
+            no_show,
+            f["last_update"],
         ])
 
     ws.clear()
@@ -340,12 +437,22 @@ def write_winter_tab(spreadsheet, ws, db):
     if len(matrix) > ws.row_count:
         ws.add_rows(len(matrix) - ws.row_count + 100)
 
-    ws.update(values=matrix, range_name=f"A1:P{len(matrix)}", value_input_option="USER_ENTERED")
-    ws.format("A1:P1", {
-        "backgroundColor": {"red": 0.09, "green": 0.22, "blue": 0.42},
-        "textFormat": {"foregroundColor": {"red": 1.0, "green": 1.0, "blue": 1.0}, "bold": True},
-        "horizontalAlignment": "CENTER",
-    })
+    ws.update(
+        values=matrix,
+        range_name=f"A1:P{len(matrix)}",
+        value_input_option="USER_ENTERED",
+    )
+    ws.format(
+        "A1:P1",
+        {
+            "backgroundColor": {"red": 0.09, "green": 0.22, "blue": 0.42},
+            "textFormat": {
+                "foregroundColor": {"red": 1.0, "green": 1.0, "blue": 1.0},
+                "bold": True,
+            },
+            "horizontalAlignment": "CENTER",
+        },
+    )
     ws.format(f"A2:P{len(matrix)}", {"horizontalAlignment": "CENTER"})
     ws.freeze(rows=1)
     ws.set_basic_filter(f"A1:P{len(matrix)}")
@@ -353,4 +460,218 @@ def write_winter_tab(spreadsheet, ws, db):
     spreadsheet.batch_update({
         "requests": [{
             "autoResizeDimensions": {
-                "dimensions": {"sheetId": ws.id, "dimension": "COLUMNS", "startIndex": 0, "end
+                "dimensions": {
+                    "sheetId": ws.id,
+                    "dimension": "COLUMNS",
+                    "startIndex": 0,
+                    "endIndex": 16,
+                }
+            }
+        }]
+    })
+
+
+def write_dashboard_tab(spreadsheet, ws, db, ts_str):
+    all_fl = list(db.values())
+    cols_header = [
+        "Categoria",
+        "Voli",
+        "Capacity",
+        "Sold_Ieri",
+        "Sold_Oggi",
+        "Delta_Sold",
+        "LF_Sold_%",
+        "Delta_LF_%",
+        "Voli_Chk",
+        "Checked_In",
+        "LF_Checkin_%",
+        "No_Show",
+    ]
+
+    matrix = []
+    header_rows = []
+
+    matrix.append([f"DASHBOARD WINTER QSR (Aggiornato: {ts_str})"] + [""] * 11)
+    matrix.append(["1. TOTALE GENERALE SEASON"] + [""] * 11)
+    matrix.append(cols_header)
+    header_rows.append(len(matrix))
+    matrix.append(["TOTALE SEASON"] + aggregate_group(all_fl))
+    matrix.append([""] * 12)
+
+    matrix.append(["2. TOTALI PER ROTTA"] + [""] * 11)
+    matrix.append(cols_header)
+    header_rows.append(len(matrix))
+    for o, d in ROUTES:
+        r = f"{o}-{d}"
+        r_fl = [f for f in all_fl if f["route"] == r]
+        if r_fl:
+            matrix.append([r] + aggregate_group(r_fl))
+    matrix.append([""] * 12)
+
+    matrix.append(["3. TOTALI PER MESE"] + [""] * 11)
+    matrix.append(cols_header)
+    header_rows.append(len(matrix))
+    for m in sorted({f["month"] for f in all_fl}):
+        m_fl = [f for f in all_fl if f["month"] == m]
+        matrix.append([m] + aggregate_group(m_fl))
+
+    ws.clear()
+    ws.update(
+        values=matrix,
+        range_name=f"A1:L{len(matrix)}",
+        value_input_option="USER_ENTERED",
+    )
+    ws.format("A1:L1", {"textFormat": {"bold": True, "fontSize": 12}})
+    for r_idx in header_rows:
+        ws.format(
+            f"A{r_idx}:L{r_idx}",
+            {
+                "backgroundColor": {"red": 0.09, "green": 0.22, "blue": 0.42},
+                "textFormat": {
+                    "foregroundColor": {"red": 1.0, "green": 1.0, "blue": 1.0},
+                    "bold": True,
+                },
+                "horizontalAlignment": "CENTER",
+            },
+        )
+    ws.format(f"B2:L{len(matrix)}", {"horizontalAlignment": "CENTER"})
+
+    spreadsheet.batch_update({
+        "requests": [{
+            "autoResizeDimensions": {
+                "dimensions": {
+                    "sheetId": ws.id,
+                    "dimension": "COLUMNS",
+                    "startIndex": 0,
+                    "endIndex": 12,
+                }
+            }
+        }]
+    })
+
+
+def main():
+    log("[START] Avvio script monitoraggio QSR...")
+    now_rome = datetime.now(ROME_TZ)
+    today = now_rome.date()
+    today_str = today.strftime("%Y-%m-%d")
+    ts_str = now_rome.strftime("%Y-%m-%d %H:%M")
+
+    mode = os.environ.get("MODE", "").strip().lower()
+    is_manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+
+    if mode == "checkin_only":
+        do_full_winter = False
+        total_days = 2  # oggi e domani (copre tutta la finestra check-in 48h)
+        run_label = "SOLO CHECK-IN (OGGI+DOMANI)"
+    else:
+        do_full_winter = is_manual or (
+            now_rome.hour == 8 and now_rome.minute < 15
+        )
+        total_days = (WINTER_END - today).days + 1 if do_full_winter else 3
+        run_label = (
+            "WINTER COMPLETA" if do_full_winter else "CHECK-IN PERIODICO"
+        )
+
+    creds_json = json.loads(os.environ["GOOGLE_CREDENTIALS_JSON"])
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive",
+    ]
+    creds = Credentials.from_service_account_info(creds_json, scopes=scopes)
+    spreadsheet = gspread.authorize(creds).open(SHEET_NAME)
+
+    ws_winter = get_or_create_tab(spreadsheet, "Winter_Voli", cols=16)
+    ws_dash = get_or_create_tab(spreadsheet, "Dashboard_Totali", cols=12)
+
+    db = load_existing_flights(ws_winter)
+    token = get_dotrez_token()
+    log(f"[OK] Token ottenuto. Voli gia in memoria: {len(db)}")
+
+    tasks = [
+        (origin, dest, (today + timedelta(days=d)).strftime("%Y-%m-%d"))
+        for d in range(total_days)
+        for (origin, dest) in ROUTES
+    ]
+    log(f"Avvio rilevazione ({run_label}): {len(tasks)} chiamate...")
+
+    fetched = []
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        futures = {
+            ex.submit(search_availability, token, o, d, dt): (f"{o}-{d}", dt)
+            for (o, d, dt) in tasks
+        }
+        for fut in as_completed(futures):
+            route, fdate = futures[fut]
+            avail = fut.result()
+            if avail:
+                fetched.extend(extract_flights(avail, route, fdate))
+
+    log(f"[OK] Estratti {len(fetched)} voli dalle availability.")
+
+    for fl in fetched:
+        key = (fl["fdate"], fl["route"], fl["flight_number"])
+        old = db.get(key)
+
+        if old:
+            old_date = old["last_update"][:10] if old["last_update"] else ""
+            sold_ieri = (
+                old["sold_oggi"]
+                if old_date != today_str
+                else old["sold_ieri"]
+            )
+            checked_in = old["checked_in"]
+            sta_val = fl["sta"] or old.get("sta", "")
+        else:
+            sold_ieri = fl["sold"]
+            checked_in = None
+            sta_val = fl["sta"]
+
+        # Aggiorna Checked_In nelle 48h prima del volo, fino a T-3h 10m (190 min)
+        mins = minutes_to_departure(
+            fl["std_raw"], fl["fdate"], fl["std"], now_rome
+        )
+        if mins is not None and 190 <= mins <= 2880:
+            chk = get_checked_in_from_seatmap(
+                fl["journey_key"], fl["fare_key"]
+            )
+            if chk is not None:
+                checked_in = chk
+                log(
+                    f"[CHECK-IN] {fl['route']} {fl['fdate']} "
+                    f"{fl['std']}->{sta_val} (T-{int(mins)}m) "
+                    f"-> Chk: {checked_in}/{fl['sold']}"
+                )
+
+        db[key] = {
+            "fdate": fl["fdate"],
+            "month": fl["month"],
+            "std": fl["std"],
+            "sta": sta_val,
+            "route": fl["route"],
+            "flight_number": fl["flight_number"],
+            "capacity": fl["capacity"],
+            "sold_ieri": sold_ieri,
+            "sold_oggi": fl["sold"],
+            "checked_in": checked_in,
+            "last_update": ts_str,
+        }
+
+    if fetched:
+        write_winter_tab(spreadsheet, ws_winter, db)
+        write_dashboard_tab(spreadsheet, ws_dash, db, ts_str)
+        log(
+            f"[OK] Aggiornati Winter_Voli ({len(db)} voli) e Dashboard_Totali."
+        )
+    else:
+        log("[WARN] Nessun volo estratto da Navitaire.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        log("[FATAL ERROR]")
+        traceback.print_exc(file=sys.stdout)
+        sys.stdout.flush()
+        sys.exit(1)
