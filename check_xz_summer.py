@@ -100,10 +100,15 @@ def extract_flights(avail_json, route, fdate):
         if isinstance(node, dict):
             new_ctx = dict(ctx)
             des = node.get("designator")
-            if isinstance(des, dict) and des.get("departure"):
-                new_ctx["std"] = des["departure"]
-            elif node.get("std"):
+            if isinstance(des, dict):
+                if des.get("departure"):
+                    new_ctx["std"] = des["departure"]
+                if des.get("arrival"):
+                    new_ctx["sta"] = des["arrival"]
+            if node.get("std"):
                 new_ctx["std"] = node["std"]
+            if node.get("sta"):
+                new_ctx["sta"] = node["sta"]
 
             ident = node.get("identifier")
             if isinstance(ident, dict) and ident.get("identifier"):
@@ -115,6 +120,8 @@ def extract_flights(avail_json, route, fdate):
             if "sold" in node and any(k in node for k in ("capacity", "lid", "available")):
                 std_raw = new_ctx.get("std", "")
                 std_clean = std_raw[11:16] if len(std_raw) >= 16 else std_raw
+                sta_raw = new_ctx.get("sta", "")
+                sta_clean = sta_raw[11:16] if len(sta_raw) >= 16 else sta_raw
                 cap = int(node.get("capacity") or node.get("lid") or 189)
                 sold = int(node.get("sold", 0))
                 lf = round((sold / cap) * 100, 1) if cap else 0.0
@@ -122,6 +129,7 @@ def extract_flights(avail_json, route, fdate):
                     "fdate": fdate,
                     "month": fdate[:7],
                     "std": std_clean,
+                    "sta": sta_clean,
                     "route": route,
                     "flight_number": new_ctx.get("flight_number", "XZ"),
                     "capacity": cap,
@@ -140,7 +148,7 @@ def extract_flights(avail_json, route, fdate):
     return found
 
 
-def get_or_create_tab(spreadsheet, title, cols=9):
+def get_or_create_tab(spreadsheet, title, cols=10):
     try:
         return spreadsheet.worksheet(title)
     except gspread.WorksheetNotFound:
@@ -187,10 +195,10 @@ def main():
     spreadsheet = gspread.authorize(
         Credentials.from_service_account_info(creds_json, scopes=scopes)
     ).open(SHEET_NAME)
-    ws = get_or_create_tab(spreadsheet, TAB_NAME, cols=9)
+    ws = get_or_create_tab(spreadsheet, TAB_NAME, cols=10)
 
     headers = [
-        "Data_Volo", "Mese", "STD", "Rotta", "Volo",
+        "Data_Volo", "Mese", "STD", "STA", "Rotta", "Volo",
         "Capacity", "Sold", "LF_%", "Ultimo_Aggiornamento"
     ]
     matrix = [headers]
@@ -198,31 +206,33 @@ def main():
     if unique_flights:
         for fl in sorted(unique_flights.values(), key=lambda x: (x["fdate"], x["route"], x["std"])):
             matrix.append([
-                fl["fdate"], fl["month"], fl["std"], fl["route"],
+                fl["fdate"], fl["month"], fl["std"], fl["sta"], fl["route"],
                 fl["flight_number"], fl["capacity"], fl["sold"], fl["lf"], ts_str
             ])
     else:
         matrix.append([
-            "NESSUN VOLO CARICATO", "", "", "QSR Summer 2027", "", "", "", "", ts_str
+            "NESSUN VOLO CARICATO", "", "", "", "QSR Summer 2027", "", "", "", "", ts_str
         ])
 
     ws.clear()
+    if ws.col_count < 10:
+        ws.add_cols(10 - ws.col_count)
     if len(matrix) > ws.row_count:
         ws.add_rows(len(matrix) - ws.row_count + 50)
 
-    ws.update(values=matrix, range_name=f"A1:I{len(matrix)}", value_input_option="USER_ENTERED")
-    ws.format("A1:I1", {
+    ws.update(values=matrix, range_name=f"A1:J{len(matrix)}", value_input_option="USER_ENTERED")
+    ws.format("A1:J1", {
         "backgroundColor": {"red": 0.13, "green": 0.37, "blue": 0.25},
         "textFormat": {"foregroundColor": {"red": 1.0, "green": 1.0, "blue": 1.0}, "bold": True},
         "horizontalAlignment": "CENTER",
     })
-    ws.format(f"A2:I{len(matrix)}", {"horizontalAlignment": "CENTER"})
+    ws.format(f"A2:J{len(matrix)}", {"horizontalAlignment": "CENTER"})
     ws.freeze(rows=1)
 
     spreadsheet.batch_update({
         "requests": [{
             "autoResizeDimensions": {
-                "dimensions": {"sheetId": ws.id, "dimension": "COLUMNS", "startIndex": 0, "endIndex": 9}
+                "dimensions": {"sheetId": ws.id, "dimension": "COLUMNS", "startIndex": 0, "endIndex": 10}
             }
         }]
     })
