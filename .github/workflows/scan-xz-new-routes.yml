@@ -1,0 +1,31 @@
+name: Scansione Nuove Rotte Aeroitalia
+
+on:
+  workflow_dispatch:
+    inputs:
+      probe_dates:
+        description: "Date da sondare separate da virgola (YYYY-MM-DD)"
+        required: true
+        default: "2027-06-15,2027-06-19"
+        type: string
+
+jobs:
+  scan-new-routes:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run scan_xz_new_routes.py
+        env:
+          PROBE_DATES: ${{ github.event.inputs.probe_dates }}
+        run: python -u scan_xz_new_routes.py
