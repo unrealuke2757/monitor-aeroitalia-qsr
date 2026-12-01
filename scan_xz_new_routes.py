@@ -14,13 +14,12 @@ from requests.adapters import HTTPAdapter
 ROME_TZ = ZoneInfo("Europe/Rome")
 SUB_KEY = "67d318c9d50e453f93860a7600bcb910"
 BASE_DOTREZ = "https://aeroitalia-gateway.azure-api.net/dotrezprod/api"
-ANON_TOKEN_URL = (
-    "https://aeroitalia-gateway.azure-api.net"
-    "/mobileappprod-api/api/user/v1/website/anonymousToken"
-)
+BASE_MOBILE = "https://aeroitalia-gateway.azure-api.net/mobileappprod-api/api"
+ANON_TOKEN_URL = f"{BASE_MOBILE}/user/v1/website/anonymousToken"
 
 SHEET_NAME = "Monitoraggio_Aeroitalia_QSR"
-TAB_NAME = "Network_Summer_Reale"
+TAB_NETWORK = "Network_Summer_Reale"
+TAB_DEEP = "Indagine_Profonda_XZ"
 HISTORY_TAB = "Storico_Markets_DB"
 
 START_STR = os.environ.get("SUMMER_START", "2027-03-28").strip()
@@ -39,13 +38,6 @@ IT_AIRPORTS = {
     "FOG", "CUF", "PMF",
 }
 
-ACTIVE_BASES = {
-    "QSR", "FCO", "LIN", "MXP", "CTA", "PMO",
-    "CAG", "OLB", "CIY", "AHO", "GOA", "TRN",
-    "TRS", "VRN", "VCE", "BLQ", "NAP", "PEG", "AOI", "FOG",
-}
-
-# Hub partner interline/codeshare da escludere (QR, EY, DL, ecc.)
 INTERLINE_HUBS = {
     "DOH", "AUH", "ATL", "BOS", "DTW", "JFK", "MSP",
 }
@@ -53,23 +45,42 @@ INTERLINE_HUBS = {
 LONDON_AIRPORTS = {"LGW", "STN", "LTN", "SEN", "LHR", "LCY", "LON"}
 
 TARGET_INTL = LONDON_AIRPORTS | {
-    # Praga
     "PRG",
-    # Spagna
     "MAD", "BCN", "AGP", "VLC", "ALC", "SVQ", "BIO",
     "PMI", "IBZ", "MAH", "TFS", "TFN", "LPA", "ACE",
     "FUE", "SPC", "GRO", "REU", "ZAZ", "SCQ", "OVD",
     "SDR", "GRX", "LEI", "RMU", "XRY", "LCG", "VGO",
-    # Grecia
     "ATH", "SKG", "HER", "CHQ", "RHO", "CFU", "JMK",
     "JTR", "ZTH", "EFL", "KGS", "JSI", "PVK", "KLX",
     "VOL", "GPA", "KVA", "AXD", "SMI", "MJT", "JKH",
     "LXS", "AOK", "JNX", "PAS", "MLO",
-    # Romania
     "OTP", "BBU", "BCM", "IAS", "CLJ", "TSR", "SBZ",
     "CND", "CRA", "OMR", "SCV", "TGM", "GHV", "BAY",
     "SUJ", "ARW",
 }
+
+# Rotte ad alta priorita da sondare in profondita (anche con posti=0 / Closed)
+DEEP_PRIORITY_PAIRS = [
+    # QSR (attive, stagionali e sospette)
+    ("QSR", "LIN"), ("QSR", "MXP"), ("QSR", "TRN"), ("QSR", "TRS"),
+    ("QSR", "GOA"), ("QSR", "CTA"), ("QSR", "PMO"), ("QSR", "OLB"),
+    ("QSR", "CAG"), ("QSR", "VCE"), ("QSR", "PMI"), ("QSR", "IBZ"),
+    ("QSR", "JMK"), ("QSR", "JTR"), ("QSR", "MAD"), ("QSR", "PRG"),
+    ("QSR", "ATH"), ("QSR", "STN"), ("QSR", "LGW"),
+    # Bergamo (attive reali)
+    ("BGY", "FOG"), ("BGY", "CIY"), ("BGY", "CTA"),
+    # Madrid, Praga, Grecia, Romania, Londra dalle basi principali
+    ("FCO", "MAD"), ("FCO", "PRG"), ("FCO", "ATH"), ("FCO", "OTP"),
+    ("FCO", "BBU"), ("FCO", "BCM"), ("FCO", "BCN"), ("FCO", "IBZ"),
+    ("FCO", "STN"), ("FCO", "LGW"), ("FCO", "LHR"),
+    ("CIY", "PRG"), ("CIY", "MAD"), ("CIY", "BCN"), ("CIY", "OTP"),
+    ("CIY", "BBU"), ("CIY", "BCM"), ("CIY", "MLA"),
+    ("CTA", "MAD"), ("CTA", "BCN"), ("CTA", "IBZ"), ("CTA", "OTP"),
+    ("CTA", "BBU"), ("CTA", "STN"),
+    ("PMO", "MAD"), ("PMO", "BCN"), ("PMO", "IBZ"), ("PMO", "OTP"),
+    ("CAG", "MAD"), ("CAG", "BCN"), ("CAG", "IBZ"), ("CAG", "OTP"),
+    ("OLB", "MAD"), ("OLB", "BCN"), ("OLB", "IBZ"), ("OLB", "STN"),
+]
 
 
 def log(msg):
@@ -134,37 +145,105 @@ def get_spreadsheet():
     return gspread.authorize(creds).open(SHEET_NAME)
 
 
-def inspect_markets(sess):
-    log("=== 1. LETTURA TABELLA MERCATI DOTREZ (/nsk/v2/resources/markets) ===")
+def probe_hidden_endpoints(sess):
+    """Testa endpoint secondari DotRez e mobileappprod-api."""
+    log("=== 1. PROBE ENDPOINT SECONDARI DOTREZ & MOBILE BFF ===")
+    candidates = [
+        f"{BASE_DOTREZ}/nsk/v1/resources/routeNetworks",
+        f"{BASE_DOTREZ}/nsk/v1/resources/cityPairs",
+        f"{BASE_DOTREZ}/nsk/v1/resources/regions",
+        f"{BASE_DOTREZ}/nsk/v1/settings/booking",
+        f"{BASE_MOBILE}/flight/v1/routes",
+        f"{BASE_MOBILE}/flight/v2/routes",
+        f"{BASE_MOBILE}/v1/routes",
+        f"{BASE_MOBILE}/v1/destinations",
+        f"{BASE_MOBILE}/config/v1/settings",
+    ]
+    hits = []
+    for url in candidates:
+        try:
+            r = sess.get(url, timeout=6)
+            short_u = url.replace("https://aeroitalia-gateway.azure-api.net", "")
+            log(f"   [PROBE] {short_u} -> HTTP {r.status_code}")
+            if r.status_code == 200:
+                hits.append((short_u, len(r.text), r.text[:250]))
+        except Exception as e:
+            log(f"   [ERR] {url}: {e}")
+    return hits
+
+
+def inspect_markets_forensic(sess):
+    """Analizza i parametri interni di tutti i 1182 mercati di Navitaire."""
+    log("\n=== 2. ANALISI FORENSE TABELLA MERCATI (/nsk/v2/resources/markets) ===")
     active_db = set()
     draft_db = set()
+    forensic_drafts = []
 
     r = sess.get(f"{BASE_DOTREZ}/nsk/v2/resources/markets", timeout=15)
-    log(f"[RES] HTTP {r.status_code}")
-    if r.status_code == 200:
-        raw = r.json()
-        items = raw.get("data") if isinstance(raw, dict) else raw
-        if not isinstance(items, list):
-            items = []
-        log(f"Record totali in tabella markets: {len(items)}")
+    if r.status_code != 200:
+        log(f"[WARN] markets HTTP {r.status_code}")
+        return active_db, draft_db, forensic_drafts
 
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            o = str(item.get("locationCode") or "").upper()
-            d = str(item.get("travelLocationCode") or "").upper()
-            inactive = bool(item.get("inActive"))
-            if len(o) != 3 or len(d) != 3:
-                continue
-            if o in INTERLINE_HUBS or d in INTERLINE_HUBS:
-                continue
+    raw = r.json()
+    items = raw.get("data") if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        items = []
 
-            if not inactive:
-                active_db.add((o, d))
-            else:
-                draft_db.add((o, d))
+    # Calcola le firme (checkin/tasse) tipiche dei mercati attivi reali XZ
+    active_signatures = set()
+    parsed = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        o = str(item.get("locationCode") or "").upper()
+        d = str(item.get("travelLocationCode") or "").upper()
+        if len(o) != 3 or len(d) != 3:
+            continue
+        inactive = bool(item.get("inActive"))
+        sig = (
+            item.get("earliestCheckInFrom"),
+            item.get("earliestCheckInTo"),
+            item.get("latestCheckInFrom"),
+            item.get("latestCheckInTo"),
+            item.get("includesTaxesAndFees"),
+            item.get("locationType"),
+            item.get("travelLocationType"),
+        )
+        parsed.append((o, d, inactive, sig))
+        if not inactive:
+            active_signatures.add(sig)
 
-    return active_db, draft_db
+    log(f"Firme operative rilevate sui mercati attivi: {active_signatures}")
+
+    for o, d, inactive, sig in parsed:
+        if o in INTERLINE_HUBS or d in INTERLINE_HUBS:
+            continue
+        if not inactive:
+            active_db.add((o, d))
+        else:
+            draft_db.add((o, d))
+            is_xz_sig = sig in active_signatures
+            is_interesting = (
+                "QSR" in (o, d)
+                or o in TARGET_INTL
+                or d in TARGET_INTL
+                or (o in IT_AIRPORTS and d in IT_AIRPORTS)
+            )
+            if is_interesting:
+                forensic_drafts.append({
+                    "route": f"{o}-{d}",
+                    "xz_signature": "SI (Configurata XZ)" if is_xz_sig else "NO (Template)",
+                    "checkin_from": sig[0],
+                    "checkin_to": sig[3],
+                    "taxes_flag": sig[4],
+                })
+
+    forensic_drafts.sort(key=lambda x: (x["xz_signature"], x["route"]))
+    log(
+        f"Attivi DB (no interline): {len(active_db)} | "
+        f"Bozze DB filtrate: {len(forensic_drafts)}"
+    )
+    return active_db, draft_db, forensic_drafts
 
 
 def sync_market_history(spreadsheet, active_db, draft_db, ts_str):
@@ -191,23 +270,13 @@ def sync_market_history(spreadsheet, active_db, draft_db, ts_str):
             history_map[(row[0].strip(), row[1].strip())] = row[2].strip()
 
     first_seen_by_route = {}
-    new_entries = []
     out_matrix = [["Rotta", "Stato_DB", "Primo_Rilevamento", "Ultimo_Check"]]
 
     for route in sorted(current_states.keys()):
         stato = current_states[route]
-        first_seen = history_map.get((route, stato))
-        if not first_seen:
-            first_seen = ts_str
-            if existing_rows:
-                new_entries.append((route, stato))
+        first_seen = history_map.get((route, stato)) or ts_str
         first_seen_by_route[route] = first_seen
         out_matrix.append([route, stato, first_seen, ts_str])
-
-    if new_entries:
-        log(f"[NOVITA DB] Rilevati {len(new_entries)} nuovi inserimenti:")
-        for rt, st in new_entries:
-            log(f"   + {rt} ({st}) rilevato il {ts_str}")
 
     ws.clear()
     if len(out_matrix) > ws.row_count:
@@ -219,6 +288,36 @@ def sync_market_history(spreadsheet, active_db, draft_db, ts_str):
     )
     ws.freeze(rows=1)
     return first_seen_by_route
+
+
+def probe_deep_availability(sess, origin, dest, probe_date):
+    """Interroga v4/availability/search includendo voli SoldOut/Closed (Lid=0)."""
+    url = f"{BASE_DOTREZ}/nsk/v4/availability/search"
+    payload = {
+        "criteria": [
+            {
+                "stations": {
+                    "originStationCodes": [origin],
+                    "destinationStationCodes": [dest],
+                },
+                "dates": {"beginDate": probe_date},
+                "filters": {
+                    "includeSoldOut": True,
+                    "flightType": "NonStop",
+                },
+            }
+        ],
+        "passengers": {"types": [{"type": "ADT", "count": 1}]},
+        "codes": {"currencyCode": "EUR"},
+        "taxesAndFees": 2,
+    }
+    try:
+        r = sess.post(url, json=payload, timeout=9)
+        if r.status_code == 200:
+            return r.json()
+    except Exception:
+        pass
+    return None
 
 
 def probe_simple_date(sess, origin, dest, probe_date):
@@ -240,14 +339,13 @@ def probe_simple_date(sess, origin, dest, probe_date):
     return None
 
 
-def extract_direct_xz_flights(avail_json, origin, dest, fdate):
-    """Estrae solo voli diretti point-to-point con vettore XZ (no interline/scali)."""
+def extract_all_xz_legs(avail_json, origin, dest, fdate):
+    """Estrae voli XZ anche se Closed/SoldOut/Lid=0."""
     found = []
     seen = set()
 
     def walk(node, ctx):
         if isinstance(node, dict):
-            # Se il nodo rappresenta un journey con piu tratte (scalo/interline), scarta
             legs = node.get("legs")
             if isinstance(legs, list) and len(legs) > 1:
                 return
@@ -264,51 +362,56 @@ def extract_direct_xz_flights(avail_json, origin, dest, fdate):
                 if des.get("arrival"):
                     new_ctx["sta"] = des["arrival"]
 
-            if node.get("std"):
-                new_ctx["std"] = node["std"]
-            if node.get("sta"):
-                new_ctx["sta"] = node["sta"]
-
             ident = node.get("identifier")
             if isinstance(ident, dict) and ident.get("identifier"):
                 cc = str(ident.get("carrierCode") or "").upper()
                 new_ctx["cc"] = cc
                 new_ctx["fn"] = f"{cc}{ident['identifier']}"
-            elif node.get("carrierCode"):
-                new_ctx["cc"] = str(node["carrierCode"]).upper()
+
+            leg_info = node.get("legInfo")
+            if isinstance(leg_info, dict):
+                if "capacity" in leg_info or "lid" in leg_info:
+                    new_ctx["cap"] = int(
+                        leg_info.get("capacity") or leg_info.get("lid") or 0
+                    )
+                if "sold" in leg_info:
+                    new_ctx["sold"] = int(leg_info.get("sold") or 0)
+                if "status" in leg_info:
+                    new_ctx["leg_status"] = str(leg_info.get("status"))
 
             if "sold" in node and any(
                 k in node for k in ("capacity", "lid", "available")
             ):
-                cc = new_ctx.get("cc", "")
-                if cc and cc != "XZ":
-                    return
-                orig_leg = new_ctx.get("orig", origin)
-                dest_leg = new_ctx.get("dest", dest)
-                if orig_leg != origin or dest_leg != dest:
-                    return
+                new_ctx["cap"] = int(
+                    node.get("capacity") or node.get("lid") or new_ctx.get("cap", 0)
+                )
+                new_ctx["sold"] = int(node.get("sold", 0))
 
-                std_raw = new_ctx.get("std", "")
-                sta_raw = new_ctx.get("sta", "")
+            # Se abbiamo designator completo + identificativo XZ, registra la leg
+            if (
+                new_ctx.get("cc") == "XZ"
+                and new_ctx.get("std")
+                and new_ctx.get("sta")
+                and new_ctx.get("orig") == origin
+                and new_ctx.get("dest") == dest
+            ):
+                std_raw = new_ctx["std"]
+                sta_raw = new_ctx["sta"]
                 std_c = std_raw[11:16] if len(std_raw) >= 16 else std_raw
                 sta_c = sta_raw[11:16] if len(sta_raw) >= 16 else sta_raw
                 fn_c = new_ctx.get("fn", "XZ")
                 k_leg = (fdate, fn_c, std_c)
-                if k_leg in seen:
-                    return
-                seen.add(k_leg)
-
-                found.append({
-                    "fdate": fdate,
-                    "fn": fn_c,
-                    "std": std_c,
-                    "sta": sta_c,
-                    "cap": int(
-                        node.get("capacity") or node.get("lid") or 189
-                    ),
-                    "sold": int(node.get("sold", 0)),
-                })
-                return
+                if k_leg not in seen:
+                    seen.add(k_leg)
+                    found.append({
+                        "fdate": fdate,
+                        "fn": fn_c,
+                        "std": std_c,
+                        "sta": sta_c,
+                        "cap": new_ctx.get("cap", 0),
+                        "sold": new_ctx.get("sold", 0),
+                        "status": new_ctx.get("leg_status", "Open"),
+                    })
 
             for v in node.values():
                 walk(v, new_ctx)
@@ -320,14 +423,17 @@ def extract_direct_xz_flights(avail_json, origin, dest, fdate):
     return found
 
 
-def check_pair_has_flights(sess, origin, dest, probe_date):
-    data = probe_simple_date(sess, origin, dest, probe_date)
+def deep_check_pair(sess, origin, dest, probe_date):
+    data = probe_deep_availability(sess, origin, dest, probe_date)
     if not data:
-        return (origin, dest, [])
+        data = probe_simple_date(sess, origin, dest, probe_date)
+    if not data:
+        return (origin, dest, probe_date, [])
     return (
         origin,
         dest,
-        extract_direct_xz_flights(data, origin, dest, probe_date),
+        probe_date,
+        extract_all_xz_legs(data, origin, dest, probe_date),
     )
 
 
@@ -339,83 +445,52 @@ def all_summer_dates():
     ]
 
 
-def write_results_to_sheet(spreadsheet, all_rows, qsr_rows, ts_str):
+def write_sheets(
+    spreadsheet, all_rows, qsr_rows, deep_hits, forensic_drafts, endpoint_hits, ts_str
+):
     if spreadsheet is None:
         log("[INFO] GOOGLE_CREDENTIALS_JSON non impostato: salto scrittura.")
         return
 
+    # --- 1. FOGLIO NETWORK_SUMMER_REALE (QSR a parte + Network completo con BGY) ---
     try:
-        ws = spreadsheet.worksheet(TAB_NAME)
+        ws_net = spreadsheet.worksheet(TAB_NETWORK)
     except gspread.WorksheetNotFound:
-        ws = spreadsheet.add_worksheet(title=TAB_NAME, rows=500, cols=15)
+        ws_net = spreadsheet.add_worksheet(title=TAB_NETWORK, rows=600, cols=15)
 
     headers = [
-        "Rotta",
-        "Ambito",
-        "Stato_Sito",
-        "Primo_Rilevamento_DB",
-        "Voli_Summer",
-        "Primo_Volo",
-        "Ultimo_Volo",
-        "Giorni_Operativi",
-        "Numero_Volo",
-        "STD",
-        "STA",
-        "Capacity",
-        "Occupati",
-        "Liberi",
-        "LF_%",
+        "Rotta", "Ambito", "Stato_Sito", "Primo_Rilevamento_DB",
+        "Voli_Summer", "Primo_Volo", "Ultimo_Volo", "Giorni_Operativi",
+        "Numero_Volo", "STD", "STA", "Capacity", "Occupati", "Liberi", "LF_%",
     ]
 
-    def pad15(row):
+    def pad(row, n=15):
         r = list(row)
-        while len(r) < 15:
+        while len(r) < n:
             r.append("")
-        return r[:15]
+        return r[:n]
 
-    matrix = []
-    matrix.append(
-        pad15([
-            f"1. QSR - DATI REALI ESTRATTI DAL SITO "
-            f"(SOLO VOLI DIRETTI XZ | Aggiornato: {ts_str})"
-        ])
+    mat_net = [
+        pad([f"1. QSR - DATI REALI ESTRATTI DAL SITO (Aggiornato: {ts_str})"]),
+        pad(headers),
+    ]
+    for r in (qsr_rows or [["Nessun dato QSR trovato", "-", "-"]]):
+        mat_net.append(pad(r))
+    mat_net.extend([pad([]), pad([])])
+    mat_net.append(
+        pad(["2. NETWORK REALE COMPLETO (INCLUSO BGY ATTIVO + VOLI CHIUSI/SOLD OUT)"])
     )
-    matrix.append(pad15(headers))
-    qsr_hdr_row = 2
+    mat_net.append(pad(headers))
+    net_hdr_idx = len(mat_net)
+    for r in (all_rows or [["Nessuna rotta trovata", "-", "-"]]):
+        mat_net.append(pad(r))
 
-    if qsr_rows:
-        for r in qsr_rows:
-            matrix.append(pad15(r))
-    else:
-        matrix.append(pad15(["Nessun dato QSR trovato sul sito", "-", "-"]))
-
-    matrix.append(pad15([]))
-    matrix.append(pad15([]))
-
-    matrix.append(
-        pad15([
-            "2. NETWORK REALE ESTRATTO DAL SITO "
-            "(SOLO VOLI DIRETTI XZ + DB NO-BGY/NO-INTERLINE)"
-        ])
-    )
-    matrix.append(pad15(headers))
-    net_hdr_row = len(matrix)
-
-    if all_rows:
-        for r in all_rows:
-            matrix.append(pad15(r))
-    else:
-        matrix.append(pad15(["Nessuna rotta trovata sul sito", "-", "-"]))
-
-    ws.clear()
-    if ws.col_count < 15:
-        ws.add_cols(15 - ws.col_count)
-    if len(matrix) > ws.row_count:
-        ws.add_rows(len(matrix) - ws.row_count + 50)
-
-    ws.update(
-        values=matrix,
-        range_name=f"A1:O{len(matrix)}",
+    ws_net.clear()
+    if len(mat_net) > ws_net.row_count:
+        ws_net.add_rows(len(mat_net) - ws_net.row_count + 50)
+    ws_net.update(
+        values=mat_net,
+        range_name=f"A1:O{len(mat_net)}",
         value_input_option="USER_ENTERED",
     )
 
@@ -427,26 +502,57 @@ def write_results_to_sheet(spreadsheet, all_rows, qsr_rows, ts_str):
         },
         "horizontalAlignment": "CENTER",
     }
-    ws.format(f"A{qsr_hdr_row}:O{qsr_hdr_row}", hdr_style)
-    ws.format(f"A{net_hdr_row}:O{net_hdr_row}", hdr_style)
-    ws.format(f"B1:O{len(matrix)}", {"horizontalAlignment": "CENTER"})
+    ws_net.format("A2:O2", hdr_style)
+    ws_net.format(f"A{net_hdr_idx}:O{net_hdr_idx}", hdr_style)
 
-    spreadsheet.batch_update({
-        "requests": [{
-            "autoResizeDimensions": {
-                "dimensions": {
-                    "sheetId": ws.id,
-                    "dimension": "COLUMNS",
-                    "startIndex": 0,
-                    "endIndex": 15,
-                }
-            }
-        }]
-    })
-    log(
-        f"[OK] Scritte {len(qsr_rows)} righe QSR e {len(all_rows)} righe "
-        f"nella scheda '{TAB_NAME}'."
+    # --- 2. FOGLIO INDAGINE_PROFONDA_XZ ---
+    try:
+        ws_deep = spreadsheet.worksheet(TAB_DEEP)
+    except gspread.WorksheetNotFound:
+        ws_deep = spreadsheet.add_worksheet(title=TAB_DEEP, rows=600, cols=8)
+
+    mat_deep = [
+        pad([f"1. VOLI NASCOSTI / LID=0 / CLOSED INTERCETTATI ({ts_str})"], 8),
+        pad(["Rotta", "Data", "Volo", "STD", "STA", "Capacity", "Sold", "Stato_Leg"], 8),
+    ]
+    if deep_hits:
+        for h in deep_hits:
+            mat_deep.append(pad(h, 8))
+    else:
+        mat_deep.append(
+            pad(["Nessun volo nascosto/Lid=0 esposto dalle API pubbliche", "-", "-"], 8)
+        )
+
+    mat_deep.extend([pad([], 8), pad([], 8)])
+    mat_deep.append(
+        pad(["2. ANALISI FORENSE BOZZE DB (inActive=True) - FIRMA OPERATIVA XZ"], 8)
     )
+    mat_deep.append(
+        pad(["Rotta", "Firma_Operativa_XZ", "CheckIn_From", "CheckIn_To", "Taxes_Flag", "", "", ""], 8)
+    )
+    f_hdr_idx = len(mat_deep)
+    for fd in forensic_drafts:
+        mat_deep.append(
+            pad([
+                fd["route"],
+                fd["xz_signature"],
+                fd["checkin_from"],
+                fd["checkin_to"],
+                fd["taxes_flag"],
+            ], 8)
+        )
+
+    ws_deep.clear()
+    if len(mat_deep) > ws_deep.row_count:
+        ws_deep.add_rows(len(mat_deep) - ws_deep.row_count + 50)
+    ws_deep.update(
+        values=mat_deep,
+        range_name=f"A1:H{len(mat_deep)}",
+        value_input_option="USER_ENTERED",
+    )
+    ws_deep.format("A2:H2", hdr_style)
+    ws_deep.format(f"A{f_hdr_idx}:H{f_hdr_idx}", hdr_style)
+    log(f"[OK] Aggiornati '{TAB_NETWORK}' e '{TAB_DEEP}' su Google Sheets.")
 
 
 def main():
@@ -456,54 +562,63 @@ def main():
     sess = make_session()
     token = get_token(sess)
     sess.headers.update({"authorization": token})
-    log(f"[OK] Token ottenuto. Summer: {START_STR} -> {END_STR}\n")
+    log(f"[OK] Token ottenuto. Finestra Summer: {START_STR} -> {END_STR}\n")
 
     spreadsheet = get_spreadsheet()
-    active_db, draft_db = inspect_markets(sess)
+    endpoint_hits = probe_hidden_endpoints(sess)
+    active_db, draft_db, forensic_drafts = inspect_markets_forensic(sess)
     first_seen_map = sync_market_history(
         spreadsheet, active_db, draft_db, ts_str
     )
 
-    # Sonda rapida su 3 date Summer per isolare SOLO le tratte con voli reali XZ
-    intl_pairs = {
-        (b, t) for b in ACTIVE_BASES for t in TARGET_INTL if b != t
-    }
-    qsr_dom_pairs = {
-        ("QSR", it_apt) for it_apt in IT_AIRPORTS if it_apt != "QSR"
-    }
-    active_no_bgy = {
-        (o, d) for (o, d) in active_db if "BGY" not in (o, d)
-    }
+    # Costruisci le coppie da sondare in profondita (andata + ritorno)
+    probe_pairs = set()
+    for o, d in DEEP_PRIORITY_PAIRS:
+        probe_pairs.add((o, d))
+        probe_pairs.add((d, o))
+    for o, d in active_db:
+        probe_pairs.add((o, d))
 
-    all_probe_pairs = sorted(intl_pairs | qsr_dom_pairs | active_no_bgy)
-    sample_dates = ["2027-05-14", "2027-07-13", "2027-07-18"]
-    tasks = [(o, d, dt) for dt in sample_dates for (o, d) in all_probe_pairs]
+    sample_dates = [
+        "2027-04-16", "2027-05-14", "2027-06-15",
+        "2027-07-13", "2027-07-18", "2027-09-17",
+    ]
+    tasks = [(o, d, dt) for dt in sample_dates for (o, d) in sorted(probe_pairs)]
+    log(f"\n=== 3. SONDA PROFONDA (includeSoldOut=True) SU {len(tasks)} TEST ===")
 
-    log(f"\n=== 2. DISCOVERY VOLI REALI DIRETTI XZ ({len(tasks)} test) ===")
-    routes_with_flights = set()
-    with ThreadPoolExecutor(max_workers=30) as ex:
+    routes_with_any_leg = set()
+    deep_hits = []
+    with ThreadPoolExecutor(max_workers=25) as ex:
         futs = [
-            ex.submit(check_pair_has_flights, sess, o, d, dt)
+            ex.submit(deep_check_pair, sess, o, d, dt)
             for (o, d, dt) in tasks
         ]
         for fut in as_completed(futs):
-            o, d, fls = fut.result()
-            if fls:
-                routes_with_flights.add((o, d))
-                routes_with_flights.add((d, o))
+            o, d, dt, legs = fut.result()
+            if legs:
+                routes_with_any_leg.add((o, d))
+                routes_with_any_leg.add((d, o))
+                for lg in legs:
+                    if lg["cap"] == 0 or lg["status"] not in ("0", "Open"):
+                        deep_hits.append([
+                            f"{o}-{d}", dt, lg["fn"], lg["std"], lg["sta"],
+                            lg["cap"], lg["sold"], lg["status"],
+                        ])
+                        log(
+                            f"   [NASCOSTO/CLOSED] {o}-{d} {dt} {lg['fn']} "
+                            f"{lg['std']}->{lg['sta']} cap={lg['cap']} st={lg['status']}"
+                        )
 
-    # Scansiona i 217 giorni SOLO sulle tratte che hanno davvero voli in vendita!
-    routes_to_scan = sorted(routes_with_flights)
     summer_dates = all_summer_dates()
     log(
-        f"\n=== 3. DETTAGLIO 217 GIORNI SOLO SULLE {len(routes_to_scan)} "
-        f"TRATTE CON VOLI REALI ==="
+        f"\n=== 4. SCANSIONE 217 GIORNI SOLO SULLE {len(routes_with_any_leg)} "
+        f"TRATTE CON VOLI RILEVATI ==="
     )
 
     all_rows = []
     processed = set()
 
-    for o, d in routes_to_scan:
+    for o, d in sorted(routes_with_any_leg):
         processed.add((o, d))
         route_str = f"{o}-{d}"
         ambito = (
@@ -516,16 +631,14 @@ def main():
         fl_list = []
         with ThreadPoolExecutor(max_workers=25) as ex:
             futs = {
-                ex.submit(probe_simple_date, sess, o, d, dt): dt
+                ex.submit(probe_deep_availability, sess, o, d, dt): dt
                 for dt in summer_dates
             }
             for fut in as_completed(futs):
                 dt = futs[fut]
                 data = fut.result()
                 if data:
-                    fl_list.extend(
-                        extract_direct_xz_flights(data, o, d, dt)
-                    )
+                    fl_list.extend(extract_all_xz_legs(data, o, d, dt))
 
         fl_list.sort(key=lambda x: (x["fdate"], x["std"]))
         if not fl_list:
@@ -549,32 +662,26 @@ def main():
         fns = sorted({x["fn"] for x in fl_list if x["fn"]})
         stds = sorted({x["std"] for x in fl_list if x["std"]})
         stas = sorted({x["sta"] for x in fl_list if x["sta"]})
+        stato_str = (
+            "IN VENDITA SUL SITO"
+            if tot_cap > 0
+            else "CARICATO MA CHIUSO (LID=0)"
+        )
 
         log(
-            f"[IN VENDITA] {route_str} | Voli: {tot_fl} | "
+            f"[{stato_str}] {route_str} | Voli: {tot_fl} | "
             f"{first_dt} -> {last_dt} | Sold: {tot_sold}/{tot_cap}"
         )
 
         all_rows.append([
-            route_str,
-            ambito,
-            "IN VENDITA SUL SITO",
-            first_seen,
-            tot_fl,
-            first_dt,
-            last_dt,
-            ",".join(dows),
-            " / ".join(fns[:3]),
-            " / ".join(stds[:3]),
-            " / ".join(stas[:3]),
-            tot_cap,
-            tot_sold,
-            tot_lib,
-            lf_pct,
+            route_str, ambito, stato_str, first_seen, tot_fl,
+            first_dt, last_dt, ",".join(dows),
+            " / ".join(fns[:3]), " / ".join(stds[:3]), " / ".join(stas[:3]),
+            tot_cap, tot_sold, tot_lib, lf_pct,
         ])
 
-    # Aggiungi subito (0s) i mercati ATTIVI in DB (no BGY) con 0 voli Summer
-    for o, d in sorted(active_no_bgy):
+    # Aggiungi tutti i mercati ATTIVI in DB (INCLUSO BGY-FOG, BGY-CIY, QSR-LIN, ecc.)
+    for o, d in sorted(active_db):
         if (o, d) in processed:
             continue
         processed.add((o, d))
@@ -586,25 +693,22 @@ def main():
         )
         first_seen = first_seen_map.get(route_str, "-")
         all_rows.append([
-            route_str,
-            ambito,
-            "ATTIVO IN DB (0 VOLI SUMMER)",
-            first_seen,
+            route_str, ambito, "ATTIVO IN DB (0 VOLI SUMMER)", first_seen,
             0, "-", "-", "-", "-", "-", "-", 0, 0, 0, 0.0,
         ])
 
-    # Aggiungi subito (0s) le BOZZE pertinenti (no BGY, no interline)
-    for o, d in sorted(draft_db):
-        if (o, d) in processed or "BGY" in (o, d):
+    # Aggiungi le bozze target rilevanti (es. FCO-MAD, FCO-PRG, CIY-PRG, ecc.)
+    for fd in forensic_drafts:
+        route_str = fd["route"]
+        o, d = route_str.split("-")
+        if (o, d) in processed:
             continue
-        is_relevant_draft = (
-            (o in ACTIVE_BASES and d in TARGET_INTL)
-            or (d in ACTIVE_BASES and o in TARGET_INTL)
-            or ("QSR" in (o, d))
-        )
-        if not is_relevant_draft:
+        if not (
+            "QSR" in (o, d)
+            or (o in IT_AIRPORTS and d in TARGET_INTL)
+            or (d in IT_AIRPORTS and o in TARGET_INTL)
+        ):
             continue
-        route_str = f"{o}-{d}"
         ambito = (
             "Nazionale"
             if (o in IT_AIRPORTS and d in IT_AIRPORTS)
@@ -614,23 +718,24 @@ def main():
         all_rows.append([
             route_str,
             ambito,
-            "BOZZA IN DB (inActive=True)",
+            f"BOZZA DB ({fd['xz_signature']})",
             first_seen,
             0, "-", "-", "-", "-", "-", "-", 0, 0, 0, 0.0,
         ])
-
-    status_rank = {
-        "IN VENDITA SUL SITO": 0,
-        "ATTIVO IN DB (0 VOLI SUMMER)": 1,
-        "BOZZA IN DB (inActive=True)": 2,
-    }
-    all_rows.sort(key=lambda r: (status_rank.get(r[2], 9), r[0]))
 
     qsr_rows = [
         r for r in all_rows
         if r[0].startswith("QSR-") or r[0].endswith("-QSR")
     ]
-    write_results_to_sheet(spreadsheet, all_rows, qsr_rows, ts_str)
+    write_sheets(
+        spreadsheet,
+        all_rows,
+        qsr_rows,
+        deep_hits,
+        forensic_drafts,
+        endpoint_hits,
+        ts_str,
+    )
 
 
 if __name__ == "__main__":
