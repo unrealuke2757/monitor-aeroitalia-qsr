@@ -35,12 +35,18 @@ def log(msg):
     print(msg, flush=True)
 
 
-def get_operating_dates(origin, dest, start_date, end_date):
-    """Recupera i giorni effettivi di volo dal timetable Ryanair per evitare aperture inutili."""
-    dates = set()
+def get_operating_schedule(origin, dest, start_date, end_date):
+    """
+    Recupera dal timetable Ryanair un dizionario:
+    { "YYYY-MM-DD": {"std": "HH:MM", "sta": "HH:MM"} }
+    """
+    schedule = {}
     cur = date(start_date.year, start_date.month, 1)
     headers = {
-        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36",
+        "user-agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
         "accept": "application/json",
     }
 
@@ -55,24 +61,36 @@ def get_operating_dates(origin, dest, start_date, end_date):
                 data = r.json()
                 for d_item in data.get("days") or []:
                     day_num = d_item.get("day")
-                    if day_num and (d_item.get("flights") or []):
+                    flights = d_item.get("flights") or []
+                    if day_num and flights:
                         d_obj = date(cur.year, cur.month, int(day_num))
                         if start_date <= d_obj <= end_date:
-                            dates.add(d_obj.strftime("%Y-%m-%d"))
+                            f0 = flights[0]
+                            dt_str = d_obj.strftime("%Y-%m-%d")
+                            schedule[dt_str] = {
+                                "std": str(f0.get("departureTime") or "")[:5],
+                                "sta": str(f0.get("arrivalTime") or "")[:5],
+                            }
         except Exception as e:
-            log(f"[WARN] Timetable {origin}-{dest} {cur.year}-{cur.month:02d}: {e}")
+            log(
+                f"[WARN] Timetable {origin}-{dest} "
+                f"{cur.year}-{cur.month:02d}: {e}"
+            )
 
         if cur.month == 12:
             cur = date(cur.year + 1, 1, 1)
         else:
             cur = date(cur.year, cur.month + 1, 1)
 
-    if dates:
-        return sorted(dates)
+    if schedule:
+        return schedule
 
-    log(f"[WARN] Timetable vuoto per {origin}-{dest}, uso fallback giornaliero.")
+    log(f"[WARN] Timetable vuoto per {origin}-{dest}, uso fallback.")
     total_days = (end_date - start_date).days + 1
-    return [(start_date + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(total_days)]
+    for i in range(total_days):
+        dt_str = (start_date + timedelta(days=i)).strftime("%Y-%m-%d")
+        schedule[dt_str] = {"std": "", "sta": ""}
+    return schedule
 
 
 def click_if_visible(page, selectors, timeout=3000):
@@ -104,7 +122,7 @@ def load_existing_ryr(ws):
         if len(r) < 10 or not r[0]:
             continue
         if len(r) == 10:
-            r = r[:4] + [""] + r[4:]  # compatibilità con vecchie righe senza STA
+            r = r[:4] + [""] + r[4:]
         key = (r[0], r[2])  # (Data_Volo, Rotta)
         db[key] = r[:11]
     return db
@@ -133,12 +151,22 @@ def write_ryr_tab(spreadsheet, ws, db):
     if len(matrix) > ws.row_count:
         ws.add_rows(len(matrix) - ws.row_count + 100)
 
-    ws.update(values=matrix, range_name=f"A1:K{len(matrix)}", value_input_option="USER_ENTERED")
-    ws.format("A1:K1", {
-        "backgroundColor": {"red": 0.05, "green": 0.21, "blue": 0.55},
-        "textFormat": {"foregroundColor": {"red": 1.0, "green": 1.0, "blue": 1.0}, "bold": True},
-        "horizontalAlignment": "CENTER",
-    })
+    ws.update(
+        values=matrix,
+        range_name=f"A1:K{len(matrix)}",
+        value_input_option="USER_ENTERED",
+    )
+    ws.format(
+        "A1:K1",
+        {
+            "backgroundColor": {"red": 0.05, "green": 0.21, "blue": 0.55},
+            "textFormat": {
+                "foregroundColor": {"red": 1.0, "green": 1.0, "blue": 1.0},
+                "bold": True,
+            },
+            "horizontalAlignment": "CENTER",
+        },
+    )
     ws.format(f"A2:K{len(matrix)}", {"horizontalAlignment": "CENTER"})
     ws.freeze(rows=1)
     ws.set_basic_filter(f"A1:K{len(matrix)}")
@@ -146,21 +174,27 @@ def write_ryr_tab(spreadsheet, ws, db):
     spreadsheet.batch_update({
         "requests": [{
             "autoResizeDimensions": {
-                "dimensions": {"sheetId": ws.id, "dimension": "COLUMNS", "startIndex": 0, "endIndex": 11}
+                "dimensions": {
+                    "sheetId": ws.id,
+                    "dimension": "COLUMNS",
+                    "startIndex": 0,
+                    "endIndex": 11,
+                }
             }
         }]
     })
 
 
-def scrape_route(browser, origin, dest, date_out):
+def scrape_route(browser, origin, dest, date_out, sched_std="", sched_sta=""):
     route = f"{origin}-{dest}"
     url = (
         f"https://www.ryanair.com/it/it/trip/flights/select?"
         f"adults=1&teens=0&children=0&infants=0&dateOut={date_out}&dateIn="
         f"&isConnectedFlight=false&discount=0&promoCode=&isReturn=false"
         f"&originIata={origin}&destinationIata={dest}"
-        f"&tpAdults=1&tpTeens=0&tpChildren=0&tpInfants=0&tpStartDate={date_out}"
-        f"&tpEndDate=&tpDiscount=0&tpPromoCode=&tpOriginIata={origin}&tpDestinationIata={dest}"
+        f"&tpAdults=1&tpTeens=0&tpChildren=0&tpInfants=0"
+        f"&tpStartDate={date_out}&tpEndDate=&tpDiscount=0&tpPromoCode="
+        f"&tpOriginIata={origin}&tpDestinationIata={dest}"
     )
 
     context = browser.new_context(
@@ -178,8 +212,8 @@ def scrape_route(browser, origin, dest, date_out):
     result = {
         "route": route,
         "fdate": date_out,
-        "std": "",
-        "sta": "",
+        "std": sched_std,
+        "sta": sched_sta,
         "model": "",
         "capacity": None,
         "occupied": None,
@@ -217,52 +251,70 @@ def scrape_route(browser, origin, dest, date_out):
 
         click_if_visible(
             page,
-            ['button[data-ref="cookie.accept-all"]', 'button:has-text("Sì, accetto")'],
+            [
+                'button[data-ref="cookie.accept-all"]',
+                'button:has-text("Sì, accetto")',
+            ],
             timeout=2500,
         )
 
-        flight_card = page.locator('flight-card-new, [data-e2e="flight-card--outbound"]').first
+        flight_card = page.locator(
+            'flight-card-new, [data-e2e="flight-card--outbound"]'
+        ).first
         try:
             flight_card.wait_for(state="visible", timeout=12000)
         except PWTimeout:
             log(f"[SKIP] {route} {date_out}: nessun volo prenotabile/aperto.")
             return None
 
-        try:
-            card_text = flight_card.inner_text()
-            times = re.findall(r"\b([0-2]\d:[0-5]\d)\b", card_text)
-            if len(times) >= 1:
-                result["std"] = times[0]
-            if len(times) >= 2:
-                result["sta"] = times[1]
-        except Exception:
-            pass
+        # Fallback DOM se il timetable non aveva STD/STA
+        if not result["std"] or not result["sta"]:
+            try:
+                card_text = flight_card.inner_text()
+                times = re.findall(r"([0-2]\d:[0-5]\d)", card_text)
+                if not result["std"] and len(times) >= 1:
+                    result["std"] = times[0]
+                if not result["sta"] and len(times) >= 2:
+                    result["sta"] = times[1]
+            except Exception:
+                pass
 
         flight_card.click()
         page.wait_for_timeout(1500)
 
         click_if_visible(
             page,
-            ['[data-e2e="fare-card--standard"] button', 'button:has-text("Basic")'],
+            [
+                '[data-e2e="fare-card--standard"] button',
+                'button:has-text("Basic")',
+            ],
             timeout=5000,
         )
         page.wait_for_timeout(1500)
 
         click_if_visible(
             page,
-            ['button[data-e2e="value"]', 'button:has-text("Continua con Basic")'],
+            [
+                'button[data-e2e="value"]',
+                'button:has-text("Continua con Basic")',
+            ],
             timeout=3000,
         )
         page.wait_for_timeout(1500)
 
         click_if_visible(
             page,
-            ['.login-touchpoint__login-later', 'button:has-text("Accedi più tardi")'],
+            [
+                '.login-touchpoint__login-later',
+                'button:has-text("Accedi più tardi")',
+            ],
             timeout=5000,
         )
         page.wait_for_timeout(1500)
 
-        title_dd = page.locator('pax-passenger button.dropdown__toggle, button.dropdown__toggle').first
+        title_dd = page.locator(
+            'pax-passenger button.dropdown__toggle, button.dropdown__toggle'
+        ).first
         title_dd.scroll_into_view_if_needed()
         title_dd.click(timeout=12000)
         page.wait_for_timeout(400)
@@ -273,7 +325,10 @@ def scrape_route(browser, origin, dest, date_out):
 
         click_if_visible(
             page,
-            ['button.continue-flow__button', 'button:has-text("Continua")'],
+            [
+                'button.continue-flow__button',
+                'button:has-text("Continua")',
+            ],
             timeout=7000,
         )
         page.wait_for_url(re.compile(r".*/seats.*"), timeout=25000)
@@ -291,13 +346,20 @@ def scrape_route(browser, origin, dest, date_out):
         }""")
 
         cap = dom_stats["total"] or CAPACITY_BY_MODEL.get(result["model"], 189)
-        occ = result["occupied"] if result["occupied"] is not None else dom_stats["occupied"]
+        occ = (
+            result["occupied"]
+            if result["occupied"] is not None
+            else dom_stats["occupied"]
+        )
         avail = cap - occ
 
         result["capacity"] = cap
         result["occupied"] = occ
         result["available"] = avail
-        log(f"[OK] {route} {date_out} {result['std']}->{result['sta']} | {occ}/{cap} (Liberi={avail})")
+        log(
+            f"[OK] {route} {date_out} {result['std']}->{result['sta']} | "
+            f"{occ}/{cap} (Liberi={avail})"
+        )
         return result
 
     except Exception as e:
@@ -316,82 +378,5 @@ def main():
     do_full_winter = is_manual or (now_rome.hour == 6 and now_rome.minute < 30)
     end_date = WINTER_END if do_full_winter else today
 
-    log(f"[START] Monitoraggio Ryanair QSR ({'WINTER COMPLETA' if do_full_winter else 'OGGI'}) - {ts_str}")
-
-    creds_json = json.loads(os.environ["GOOGLE_CREDENTIALS_JSON"])
-    scopes = [
-        "https://www.googleapis.com/auth/spreadsheets",
-        "https://www.googleapis.com/auth/drive",
-    ]
-    spreadsheet = gspread.authorize(
-        Credentials.from_service_account_info(creds_json, scopes=scopes)
-    ).open(SHEET_NAME)
-    ws = get_or_create_tab(spreadsheet, TAB_NAME, cols=11)
-    db = load_existing_ryr(ws)
-
-    tasks_by_date = {}
-    for origin, dest in RYR_ROUTES:
-        op_dates = get_operating_dates(origin, dest, today, end_date)
-        log(f"[CALENDARIO] {origin}-{dest}: {len(op_dates)} date -> prime 5: {op_dates[:5]}")
-        for dt_str in op_dates:
-            tasks_by_date.setdefault(dt_str, []).append((origin, dest, dt_str))
-
-    tasks = []
-    for dt_str in sorted(tasks_by_date.keys()):
-        tasks.extend(tasks_by_date[dt_str])
-
-    log(f"[INFO] Totale controlli pianificati: {len(tasks)}")
-
-    updated = 0
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=["--disable-blink-features=AutomationControlled"],
-        )
-        try:
-            for idx, (origin, dest, dt_str) in enumerate(tasks, start=1):
-                res = scrape_route(browser, origin, dest, dt_str)
-                if not res:
-                    continue
-                cap = res["capacity"]
-                occ = res["occupied"]
-                avail = res["available"]
-                lf = round((occ / cap) * 100, 1) if cap else 0.0
-
-                key = (res["fdate"], res["route"])
-                db[key] = [
-                    res["fdate"],
-                    res["fdate"][:7],
-                    res["route"],
-                    res["std"],
-                    res["sta"],
-                    res["model"] or "73Q",
-                    cap,
-                    occ,
-                    avail,
-                    lf,
-                    ts_str,
-                ]
-                updated += 1
-
-                if updated % 6 == 0:
-                    write_ryr_tab(spreadsheet, ws, db)
-                    log(f"[SAVE] Salvataggio intermedio ({updated} voli aggiornati, {idx}/{len(tasks)} controllati)")
-        finally:
-            browser.close()
-
-    if updated > 0:
-        write_ryr_tab(spreadsheet, ws, db)
-        log(f"[OK] Completato: salvati {updated} voli su '{TAB_NAME}' (totale in foglio: {len(db)}).")
-    else:
-        log("[INFO] Nessun volo Ryanair aperto/aggiornato in questo giro.")
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except Exception:
-        log("[FATAL ERROR]")
-        traceback.print_exc(file=sys.stdout)
-        sys.stdout.flush()
-        sys.exit(1)
+    label = "WINTER COMPLETA" if do_full_winter else "OGGI"
+    log(f"[START] Monitoraggio Ryanair QSR ({label}) - {
