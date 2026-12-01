@@ -4,7 +4,8 @@ import re
 import sys
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, timedelta
+from datetime import datetime
+from urllib.parse import urljoin
 from zoneinfo import ZoneInfo
 
 import gspread
@@ -97,202 +98,137 @@ def get_spreadsheet():
     return gspread.authorize(creds).open(SHEET_NAME)
 
 
-def probe_stations_metadata(sess):
-    """Isola le stazioni con metadati realmente configurati da XZ."""
-    log("=== 1. FORENSICS METADATI STATIONS (/nsk/v1/resources/stations) ===")
+def inspect_active_stations(sess):
+    """Estrae solo le 65 stazioni realmente abilitate (inActive=False)."""
+    log("=== 1. STAZIONI ABILITATE IN NAVITAIRE (inActive=False) ===")
     r = sess.get(f"{BASE_DOTREZ}/nsk/v1/resources/stations", timeout=15)
-    configured = []
+    active_stations = []
     if r.status_code != 200:
-        log(f"[WARN] stations HTTP {r.status_code}")
-        return configured
+        return active_stations
 
     payload = r.json()
     items = payload.get("data") if isinstance(payload, dict) else payload
     if not isinstance(items, list):
-        return configured
+        return active_stations
 
-    # Analizza quali campi differenziano una stazione configurata da una stock
     for it in items:
         if not isinstance(it, dict):
             continue
         code = str(it.get("stationCode") or it.get("code") or "").upper()
         if len(code) != 3 or code in INTERLINE_HUBS:
             continue
-        inactive = it.get("inActive")
-        tz = it.get("timeZoneCode") or ""
-        cc = it.get("countryCode") or ""
-        curr = it.get("currencyCode") or ""
-        name = it.get("shortName") or it.get("name") or ""
+        if it.get("inActive") is False:
+            name = it.get("shortName") or it.get("name") or ""
+            ambito = "Italia" if code in IT_AIRPORTS else "Estero"
+            active_stations.append((code, name, ambito))
 
-        # Le stazioni toccate dal vettore hanno inActive=False oppure tz/curr valorizzati
-        if inactive is False or tz or curr:
-            configured.append({
-                "code": code,
-                "name": name,
-                "cc": cc,
-                "inActive": str(inactive),
-                "tz": tz,
-                "curr": curr,
-            })
-
-    log(f"Stazioni con metadati custom/attivi: {len(configured)}")
-    for st in sorted(configured, key=lambda x: (x["inActive"], x["code"]))[:80]:
-        log(
-            f"   [STATION] {st['code']} ({st['name']}) | cc={st['cc']} | "
-            f"inActive={st['inActive']} | tz={st['tz']} | curr={st['curr']}"
-        )
-    return configured
+    active_stations.sort(key=lambda x: (x[2], x[0]))
+    log(f"Totale stazioni abilitate (inActive=False): {len(active_stations)}")
+    for c, nm, amb in active_stations:
+        if amb == "Estero" or c == "QSR":
+            log(f"   [{amb.upper()}] {c} -> {nm}")
+    return active_stations
 
 
-def probe_resources_and_settings(sess):
-    """Esplora settings/booking e tabelle tariffe/tasse/SSR."""
-    log("\n=== 2. PROBE SETTINGS & RESOURCE TABLES DOTREZ ===")
-    endpoints = [
-        "/nsk/v1/settings/booking",
-        "/nsk/v2/settings/booking",
-        "/nsk/v1/settings/general",
-        "/nsk/v1/resources/fees",
-        "/nsk/v1/resources/ssrs",
-        "/nsk/v1/resources/fares",
-        "/nsk/v1/resources/fareClasses",
+def deep_inspect_fees_and_resources(sess):
+    """Scava nei 128 KB di /fees, /ssrs, /equipment e /settings/booking."""
+    log("\n=== 2. SCAVO IN FEES (128KB), SSRS, EQUIPMENT E SETTINGS ===")
+    fee_rows = []
+    stations_in_fees = set()
+    routes_in_fees = set()
+
+    # 1. Fees (tasse aeroportuali e regole per scalo/rotta)
+    try:
+        r = sess.get(f"{BASE_DOTREZ}/nsk/v1/resources/fees", timeout=15)
+        log(f"   [FEES] HTTP {r.status_code} ({len(r.text)} bytes)")
+        if r.status_code == 200:
+            raw = r.json()
+            items = raw.get("data") if isinstance(raw, dict) else raw
+            if isinstance(items, list):
+                log(f"   Record totali in fees: {len(items)}")
+                for f in items:
+                    if not isinstance(f, dict):
+                        continue
+                    fcode = str(f.get("feeCode") or f.get("code") or "")
+                    fname = str(f.get("name") or f.get("description") or "")
+                    blob = json.dumps(f)
+                    # Cerca codici IATA o coppie ORIG-DEST nelle regole della fee
+                    for m in re.findall(r"\b([A-Z]{3})-([A-Z]{3})\b", blob):
+                        if (
+                            m[0] not in INTERLINE_HUBS
+                            and m[1] not in INTERLINE_HUBS
+                        ):
+                            routes_in_fees.add(f"{m[0]}-{m[1]}")
+                    for st in re.findall(
+                        r'"(?:stationCode|origin|destination|locationCode)"\s*:\s*"([A-Z]{3})"',
+                        blob,
+                    ):
+                        if st not in INTERLINE_HUBS:
+                            stations_in_fees.add(st)
+
+                    if any(
+                        k in (fcode + " " + fname).upper()
+                        for k in (
+                            "QSR", "SALERNO", "MAD", "MADRID", "PRG", "PRAGA",
+                            "LON", "STN", "LGW", "LHR", "ATH", "OTP", "BCN",
+                            "MUNICIPAL", "BOARDING", "PASSENGER", "AIRPORT",
+                        )
+                    ):
+                        fee_rows.append([fcode, fname[:60], blob[:140]])
+                        log(f"   [FEE HIT] {fcode} | {fname[:50]}")
+    except Exception as e:
+        log(f"   [WARN fees] {e}")
+
+    log(f"   Scali citati nelle regole fees: {sorted(stations_in_fees)}")
+    if routes_in_fees:
+        log(f"   Rotte citate nelle regole fees: {sorted(routes_in_fees)}")
+
+    # 2. Equipment / Flotta / Settings
+    extra_endpoints = [
+        "/nsk/v1/resources/equipment",
+        "/nsk/v1/resources/aircraft",
         "/nsk/v1/resources/productClasses",
-        "/nsk/v1/resources/currencies",
-        "/nsk/v1/resources/cultures",
+        "/nsk/v1/settings/booking",
     ]
-    extracted_codes = set()
-    hits = []
-
-    for ep in endpoints:
+    for ep in extra_endpoints:
         try:
             r = sess.get(f"{BASE_DOTREZ}{ep}", timeout=10)
-            log(f"   [GET] {ep} -> HTTP {r.status_code} ({len(r.text)} bytes)")
+            log(f"   [GET] {ep} -> HTTP {r.status_code}")
             if r.status_code == 200:
-                txt = r.text
-                hits.append((ep, len(txt), txt[:300]))
-                # Cerca eventuali coppie IATA nascoste in regole tasse/tariffe
-                for m in re.findall(r"\b([A-Z]{3})-([A-Z]{3})\b", txt):
-                    if m[0] not in INTERLINE_HUBS and m[1] not in INTERLINE_HUBS:
-                        extracted_codes.add(f"{m[0]}-{m[1]}")
-        except Exception as e:
-            log(f"   [ERR] {ep}: {e}")
-
-    if extracted_codes:
-        log(f"Coppie IATA trovate in settings/resources: {sorted(extracted_codes)}")
-    return hits, sorted(extracted_codes)
-
-
-def probe_flight_status_number(sess, flight_num, probe_date):
-    """Interroga direttamente InventoryLeg via flightStatus per numero volo."""
-    urls_and_params = [
-        (
-            f"{BASE_DOTREZ}/nsk/v1/flightStatus",
-            {
-                "flightNumber": str(flight_num),
-                "carrierCode": "XZ",
-                "beginDate": probe_date,
-            },
-        ),
-        (
-            f"{BASE_DOTREZ}/nsk/v2/flightStatus",
-            {
-                "flightNumber": str(flight_num),
-                "carrierCode": "XZ",
-                "departureDate": probe_date,
-            },
-        ),
-    ]
-    found = []
-    for url, params in urls_and_params:
-        try:
-            r = sess.get(url, params=params, timeout=6)
-            if r.status_code == 200 and '"designator"' in r.text:
-                data = r.json()
-                walk_legs(data, probe_date, str(flight_num), found)
-                if found:
-                    return found
+                log(f"      Sample: {r.text[:260]}")
         except Exception:
             pass
-    return found
+
+    return fee_rows, sorted(stations_in_fees), sorted(routes_in_fees)
 
 
-def walk_legs(node, fdate, fallback_fn, out_list):
+def walk_lowfare_any(node, out_dates):
     if isinstance(node, dict):
-        des = node.get("designator")
-        ident = node.get("identifier")
-        if isinstance(des, dict) and des.get("origin") and des.get("destination"):
-            o = str(des["origin"]).upper()
-            d = str(des["destination"]).upper()
-            std = str(des.get("departure") or "")
-            sta = str(des.get("arrival") or "")
-            cc = "XZ"
-            fn = fallback_fn
-            if isinstance(ident, dict):
-                cc = str(ident.get("carrierCode") or "XZ").upper()
-                if ident.get("identifier"):
-                    fn = str(ident["identifier"])
-            if cc == "XZ":
-                out_list.append({
-                    "fn": f"XZ{fn}",
-                    "route": f"{o}-{d}",
-                    "date": fdate,
-                    "std": std[11:16] if len(std) >= 16 else std,
-                    "sta": sta[11:16] if len(sta) >= 16 else sta,
-                    "status": str(node.get("status") or node.get("legStatus") or ""),
-                })
+        dt = (
+            node.get("date")
+            or node.get("departureDate")
+            or node.get("std")
+        )
+        if isinstance(dt, str) and len(dt) >= 10:
+            # Controlla se il nodo contiene voli o prezzi
+            has_val = False
+            for k, v in node.items():
+                kl = k.lower()
+                if any(w in kl for w in ("amount", "price", "fare", "total")):
+                    if isinstance(v, (int, float)) and v > 0:
+                        has_val = True
+                if isinstance(v, list) and len(v) > 0 and k != "errors":
+                    has_val = True
+            if has_val:
+                out_dates.append(dt[:10])
         for v in node.values():
-            walk_legs(v, fdate, fallback_fn, out_list)
+            walk_lowfare_any(v, out_dates)
     elif isinstance(node, list):
         for item in node:
-            walk_legs(item, fdate, fallback_fn, out_list)
+            walk_lowfare_any(item, out_dates)
 
 
-def scan_flight_number_blocks(sess):
-    """Scansiona i blocchi numerici XZ (QSR 20xx + 1xxx/29xx/3xxx/4xxx/5xxx)."""
-    log("\n=== 3. SCANSIONE NUMERI VOLO XZ (INVENTORY LEG BRUTE-FORCE) ===")
-    # Blocca QSR completo (2000-2099) + blocchi espansione
-    ranges = [
-        range(2000, 2100),  # Intero blocco QSR
-        range(2900, 3100),  # Nuovo blocco internazionale
-        range(1000, 1200),  # Blocco 1xxx
-        range(3100, 3300),  # Blocco 3xxx
-        range(4000, 4200),  # Blocco 4xxx
-        range(5000, 5200),  # Blocco 5xxx
-    ]
-    nums = [n for r in ranges for n in r]
-    check_dates = ["2026-12-20", "2027-04-16", "2027-07-17"]
-
-    # Prima test rapido su un volo noto (XZ2030) per vedere se flightStatus risponde
-    test_known = probe_flight_status_number(sess, 2030, "2026-12-20")
-    log(f"Test flightStatus su volo noto XZ2030 (2026-12-20): {test_known}")
-    if not test_known:
-        log("Endpoint flightStatus non espone voli su questo token: salto brute-force.")
-        return []
-
-    tasks = [(n, dt) for dt in check_dates for n in nums]
-    log(f"Scansione {len(tasks)} combinazioni numero volo x data...")
-    hits = []
-    seen = set()
-
-    with ThreadPoolExecutor(max_workers=25) as ex:
-        futs = [
-            ex.submit(probe_flight_status_number, sess, n, dt)
-            for (n, dt) in tasks
-        ]
-        for fut in as_completed(futs):
-            for item in fut.result():
-                k = (item["fn"], item["route"], item["date"], item["std"])
-                if k not in seen:
-                    seen.add(k)
-                    hits.append(item)
-                    log(
-                        f"   [FLIGHT STATUS] {item['fn']} | {item['route']} | "
-                        f"{item['date']} {item['std']}->{item['sta']} | "
-                        f"st={item['status']}"
-                    )
-    return hits
-
-
-def lowfare_month_sweep(sess, origin, dest, start_dt, end_dt):
+def lowfare_30d_sweep(sess, origin, dest, start_dt, end_dt, debug=False):
     url = f"{BASE_DOTREZ}/nsk/v4/availability/lowfare/simple"
     payload = {
         "origin": origin,
@@ -305,40 +241,31 @@ def lowfare_month_sweep(sess, origin, dest, start_dt, end_dt):
     dates_found = []
     try:
         r = sess.post(url, json=payload, timeout=10)
+        if debug:
+            log(
+                f"   [DEBUG LOWFARE {origin}->{dest} {start_dt}] "
+                f"HTTP {r.status_code} | {r.text[:300]}"
+            )
         if r.status_code == 200:
-            data = r.json()
-            walk_lowfare(data, dates_found)
-    except Exception:
-        pass
+            walk_lowfare_any(r.json(), dates_found)
+    except Exception as e:
+        if debug:
+            log(f"   [DEBUG ERR] {e}")
     return sorted(set(dates_found))
 
 
-def walk_lowfare(node, out_dates):
-    if isinstance(node, dict):
-        dt = node.get("date") or node.get("departureDate")
-        if isinstance(dt, str) and len(dt) >= 10:
-            fls = node.get("flights")
-            amt = node.get("fareAmount") or node.get("amount")
-            if (isinstance(fls, list) and len(fls) > 0) or (
-                isinstance(amt, (int, float)) and amt > 0
-            ):
-                out_dates.append(dt[:10])
-        for v in node.values():
-            walk_lowfare(v, out_dates)
-    elif isinstance(node, list):
-        for item in node:
-            walk_lowfare(item, out_dates)
+def sweep_334_days_30d_chunks(sess):
+    """Scansiona 11 mesi (Dic 2026 - Ott 2027) a finestre <= 30 giorni."""
+    log("\n=== 3. SWEEP 334 GIORNI A BLOCCHI DA 30 GG (DIC 2026 - OTT 2027) ===")
+    # Debug preliminare su rotta nota QSR-GOA ad aprile 2027
+    lowfare_30d_sweep(sess, "QSR", "GOA", "2027-04-01", "2027-04-30", debug=True)
 
-
-def sweep_334_days_on_targets(sess):
-    """Scansiona tutti i 334 giorni (Dic 2026 -> Ott 2027) via lowfare."""
-    log("\n=== 4. SWEEP COMPLETO 334 GIORNI (DIC 2026 - OTT 2027) ===")
     target_pairs = [
         ("QSR", "LIN"), ("QSR", "MXP"), ("QSR", "TRN"), ("QSR", "TRS"),
         ("QSR", "GOA"), ("QSR", "CTA"), ("QSR", "PMO"), ("QSR", "OLB"),
-        ("QSR", "CAG"), ("QSR", "PMI"), ("QSR", "IBZ"), ("QSR", "JMK"),
-        ("QSR", "JTR"), ("QSR", "MAD"), ("QSR", "PRG"), ("QSR", "ATH"),
-        ("QSR", "STN"), ("QSR", "LGW"),
+        ("QSR", "CAG"), ("QSR", "VCE"), ("QSR", "PMI"), ("QSR", "IBZ"),
+        ("QSR", "JMK"), ("QSR", "JTR"), ("QSR", "MAD"), ("QSR", "PRG"),
+        ("QSR", "ATH"), ("QSR", "STN"), ("QSR", "LGW"),
         ("FCO", "MAD"), ("FCO", "PRG"), ("FCO", "ATH"), ("FCO", "OTP"),
         ("FCO", "BBU"), ("FCO", "BCM"), ("FCO", "BCN"), ("FCO", "IBZ"),
         ("FCO", "STN"), ("FCO", "LGW"), ("FCO", "LHR"),
@@ -346,12 +273,17 @@ def sweep_334_days_on_targets(sess):
         ("BGY", "FOG"), ("BGY", "CIY"), ("BGY", "CTA"),
     ]
     windows = [
-        ("2026-12-01", "2027-01-31"),
-        ("2027-02-01", "2027-03-27"),
-        ("2027-03-28", "2027-05-31"),
-        ("2027-06-01", "2027-07-31"),
-        ("2027-08-01", "2027-09-30"),
-        ("2027-10-01", "2027-10-30"),
+        ("2026-12-01", "2026-12-31"),
+        ("2027-01-01", "2027-01-31"),
+        ("2027-02-01", "2027-02-28"),
+        ("2027-03-01", "2027-03-27"),
+        ("2027-03-28", "2027-04-26"),
+        ("2027-04-27", "2027-05-26"),
+        ("2027-05-27", "2027-06-25"),
+        ("2027-06-26", "2027-07-25"),
+        ("2027-07-26", "2027-08-24"),
+        ("2027-08-25", "2027-09-23"),
+        ("2027-09-24", "2027-10-30"),
     ]
     tasks = [
         (o, d, w1, w2)
@@ -359,9 +291,9 @@ def sweep_334_days_on_targets(sess):
         for (w1, w2) in windows
     ]
     results_by_route = {}
-    with ThreadPoolExecutor(max_workers=20) as ex:
+    with ThreadPoolExecutor(max_workers=25) as ex:
         futs = {
-            ex.submit(lowfare_month_sweep, sess, o, d, w1, w2): (o, d)
+            ex.submit(lowfare_30d_sweep, sess, o, d, w1, w2): (o, d)
             for (o, d, w1, w2) in tasks
         }
         for fut in as_completed(futs):
@@ -373,45 +305,94 @@ def sweep_334_days_on_targets(sess):
     summary = []
     for rt, dts in sorted(results_by_route.items()):
         uniq = sorted(set(dts))
-        log(f"   [LOWFARE HIT] {rt}: {len(uniq)} giorni ({uniq[0]} -> {uniq[-1]})")
+        log(f"   [LOWFARE HIT] {rt}: {len(uniq)} gg ({uniq[0]} -> {uniq[-1]})")
         summary.append([rt, len(uniq), uniq[0], uniq[-1]])
     return summary
 
 
-def inspect_asymmetric_markets(sess):
-    """Trova coppie asimmetriche (solo andata o solo ritorno) nel DB markets."""
-    log("\n=== 5. AUDIT COPPIE ASIMMETRICHE IN TABELLA MARKETS ===")
-    r = sess.get(f"{BASE_DOTREZ}/nsk/v2/resources/markets", timeout=15)
-    if r.status_code != 200:
-        return []
-    raw = r.json()
-    items = raw.get("data") if isinstance(raw, dict) else raw
-    if not isinstance(items, list):
-        return []
+def scan_web_frontend_bundles():
+    """Ispeziona HTML, config JSON e bundle JS di book.aeroitalia.com e sito."""
+    log("\n=== 4. SCANSIONE FRONTEND & BUNDLE JS AEROITALIA ===")
+    web_sess = requests.Session()
+    web_sess.headers.update({
+        "user-agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        )
+    })
 
-    pairs_state = {}
-    for it in items:
-        if not isinstance(it, dict):
-            continue
-        o = str(it.get("locationCode") or "").upper()
-        d = str(it.get("travelLocationCode") or "").upper()
-        if len(o) != 3 or len(d) != 3:
-            continue
-        if o in INTERLINE_HUBS or d in INTERLINE_HUBS:
-            continue
-        pairs_state[(o, d)] = "ATTIVO" if not it.get("inActive") else "BOZZA"
+    sites = [
+        "https://book.aeroitalia.com/",
+        "https://www.aeroitalia.com/",
+    ]
+    js_urls = set()
+    frontend_hits = []
 
-    asym = []
-    for (o, d), st in sorted(pairs_state.items()):
-        rev_st = pairs_state.get((d, o), "ASSENTE")
-        if st != rev_st:
-            log(f"   [ASIMMETRICO] {o}-{d} ({st}) vs {d}-{o} ({rev_st})")
-            asym.append([f"{o}-{d}", st, f"{d}-{o}", rev_st])
-    return asym
+    for site in sites:
+        try:
+            r = web_sess.get(site, timeout=12)
+            log(f"   [WEB] {site} -> HTTP {r.status_code} ({len(r.text)} B)")
+            if r.status_code == 200:
+                for src in re.findall(r'<script[^>]+src="([^"]+)"', r.text):
+                    full_js = urljoin(site, src)
+                    if "aeroitalia" in full_js or full_js.startswith(site):
+                        js_urls.add(full_js)
+        except Exception as e:
+            log(f"   [WARN web] {site}: {e}")
+
+    # Controlla anche eventuali file config/i18n comuni nelle SPA DotRez
+    extra_configs = [
+        "https://book.aeroitalia.com/assets/config/app.config.json",
+        "https://book.aeroitalia.com/assets/i18n/it.json",
+        "https://book.aeroitalia.com/assets/i18n/en.json",
+    ]
+    for cfg in extra_configs:
+        try:
+            r = web_sess.get(cfg, timeout=8)
+            if r.status_code == 200 and len(r.text) > 50:
+                log(f"   [CONFIG] {cfg} -> HTTP 200 ({len(r.text)} B)")
+                js_urls.add(cfg)
+        except Exception:
+            pass
+
+    keywords = [
+        "QSR", "Salerno", "PRG", "Praga", "Prague", "MAD", "Madrid",
+        "STN", "Stansted", "LGW", "Gatwick", "ATH", "Atene", "Athens",
+        "castelli", "miti", "siesta", "fiesta", "summer 2027", "summer27",
+    ]
+
+    for u in sorted(js_urls)[:15]:
+        try:
+            r = web_sess.get(u, timeout=12)
+            if r.status_code != 200:
+                continue
+            txt = r.text
+            matched = [kw for kw in keywords if re.search(rf"\b{kw}\b", txt, re.I)]
+            if matched:
+                short_u = u.split("/")[-1][:45]
+                log(f"   [BUNDLE HIT] {short_u}: {matched}")
+                # Estrai uno snippet intorno a QSR, PRG o MAD se presenti
+                for focus in ("QSR", "PRG", "MAD", "STN", "castelli", "siesta"):
+                    m = re.search(rf".{{0,60}}\b{focus}\b.{{0,60}}", txt, re.I)
+                    if m:
+                        snip = m.group(0).replace("\n", " ").strip()
+                        frontend_hits.append([short_u, focus, snip])
+        except Exception:
+            pass
+
+    return frontend_hits
 
 
 def write_forensic_sheet(
-    spreadsheet, ts_str, stations_cfg, res_pairs, fstatus_hits, lowfare_hits, asym_rows
+    spreadsheet,
+    ts_str,
+    active_stations,
+    fee_rows,
+    stations_in_fees,
+    routes_in_fees,
+    lowfare_hits,
+    frontend_hits,
 ):
     if spreadsheet is None:
         log("[INFO] GOOGLE_CREDENTIALS_JSON non impostato.")
@@ -420,45 +401,45 @@ def write_forensic_sheet(
     try:
         ws = spreadsheet.worksheet(FORENSIC_TAB)
     except gspread.WorksheetNotFound:
-        ws = spreadsheet.add_worksheet(title=FORENSIC_TAB, rows=800, cols=8)
+        ws = spreadsheet.add_worksheet(title=FORENSIC_TAB, rows=900, cols=6)
 
     def pad(row):
         r = list(row)
-        while len(r) < 8:
+        while len(r) < 6:
             r.append("")
-        return r[:8]
+        return r[:6]
 
     mat = [
-        pad([f"INDAGINE FORENSE PROFONDA AEROITALIA ({ts_str})"]),
-        pad(["1. INVENTORY LEG / FLIGHT STATUS SCOPERTE"]),
-        pad(["Volo", "Rotta", "Data", "STD", "STA", "Stato_Leg"]),
+        pad([f"INDAGINE FORENSE LIVELLO 2 AEROITALIA ({ts_str})"]),
+        pad(["1. LOWFARE SWEEP 334 GIORNI (DIC 2026 - OTT 2027)"]),
+        pad(["Rotta", "Giorni_Trovati", "Prima_Data", "Ultima_Data"]),
     ]
-    for h in (fstatus_hits or []):
-        mat.append(pad([h["fn"], h["route"], h["date"], h["std"], h["sta"], h["status"]]))
-    if not fstatus_hits:
-        mat.append(pad(["Nessun volo extra esposto da flightStatus"]))
-
-    mat.extend([pad([]), pad(["2. LOWFARE SWEEP 334 GIORNI (DIC 2026 - OTT 2027)"])])
-    mat.append(pad(["Rotta", "Giorni_Trovati", "Prima_Data", "Ultima_Data"]))
-    for r in (lowfare_hits or [["Nessun giorno aggiuntivo", 0, "-", "-"]]):
+    for r in (lowfare_hits or [["Nessun giorno trovato", 0, "-", "-"]]):
         mat.append(pad(r))
 
-    mat.extend([pad([]), pad(["3. COPPIE ASIMMETRICHE IN DB MARKETS (LAVORAZIONI IN CORSO)"])])
-    mat.append(pad(["Tratta_Andata", "Stato_Andata", "Tratta_Ritorno", "Stato_Ritorno"]))
-    for r in (asym_rows or [["Nessuna asimmetria rilevata"]]):
-        mat.append(pad(r))
+    mat.extend([pad([]), pad(["2. REGOLE FEES / TASSE & SCALI CONFIGURATI (128 KB)"])])
+    mat.append(pad(["Scali_In_Fees", ", ".join(stations_in_fees)]))
+    mat.append(pad(["Rotte_In_Fees", ", ".join(routes_in_fees) or "Nessuna"]))
+    mat.append(pad(["Codice_Fee", "Descrizione", "Dettaglio_Regola"]))
+    for fr in (fee_rows or [["Nessuna fee specifica rilevata"]]):
+        mat.append(pad(fr))
 
-    mat.extend([pad([]), pad(["4. STAZIONI CON METADATI CUSTOM IN NAVITAIRE"])])
-    mat.append(pad(["IATA", "Nome", "Paese", "inActive", "TimeZone", "Valuta"]))
-    for st in (stations_cfg or []):
-        mat.append(pad([st["code"], st["name"], st["cc"], st["inActive"], st["tz"], st["curr"]]))
+    mat.extend([pad([]), pad(["3. INDIZI ESTRATTI DAI BUNDLE JS / CONFIG FRONTEND"])])
+    mat.append(pad(["File_Bundle", "Keyword", "Contesto_Codice"]))
+    for fh in (frontend_hits or [["Nessun match nei bundle JS pubblici"]]):
+        mat.append(pad(fh))
+
+    mat.extend([pad([]), pad(["4. TUTTE LE 65 STAZIONI ABILITATE (inActive=False)"])])
+    mat.append(pad(["IATA", "Nome_Sito", "Ambito"]))
+    for c, nm, amb in active_stations:
+        mat.append(pad([c, nm, amb]))
 
     ws.clear()
     if len(mat) > ws.row_count:
         ws.add_rows(len(mat) - ws.row_count + 50)
     ws.update(
         values=mat,
-        range_name=f"A1:H{len(mat)}",
+        range_name=f"A1:F{len(mat)}",
         value_input_option="USER_ENTERED",
     )
     log(f"[OK] Scritta indagine completa nella scheda '{FORENSIC_TAB}'.")
@@ -472,20 +453,22 @@ def main():
     log(f"[OK] Token ottenuto ({ts_str})\n")
 
     spreadsheet = get_spreadsheet()
-    stations_cfg = probe_stations_metadata(sess)
-    _, res_pairs = probe_resources_and_settings(sess)
-    fstatus_hits = scan_flight_number_blocks(sess)
-    lowfare_hits = sweep_334_days_on_targets(sess)
-    asym_rows = inspect_asymmetric_markets(sess)
+    active_stations = inspect_active_stations(sess)
+    fee_rows, stations_in_fees, routes_in_fees = deep_inspect_fees_and_resources(
+        sess
+    )
+    lowfare_hits = sweep_334_days_30d_chunks(sess)
+    frontend_hits = scan_web_frontend_bundles()
 
     write_forensic_sheet(
         spreadsheet,
         ts_str,
-        stations_cfg,
-        res_pairs,
-        fstatus_hits,
+        active_stations,
+        fee_rows,
+        stations_in_fees,
+        routes_in_fees,
         lowfare_hits,
-        asym_rows,
+        frontend_hits,
     )
 
 
