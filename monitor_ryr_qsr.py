@@ -35,11 +35,43 @@ def log(msg):
     print(msg, flush=True)
 
 
+def extract_ryr_times(node, target_date):
+    """Estrae STD e STA dal JSON availability di Ryanair."""
+    if isinstance(node, dict):
+        t_list = node.get("time")
+        if (
+            isinstance(t_list, list)
+            and len(t_list) >= 2
+            and isinstance(t_list[0], str)
+            and isinstance(t_list[1], str)
+            and len(t_list[0]) >= 16
+            and len(t_list[1]) >= 16
+            and t_list[0].startswith(target_date)
+        ):
+            return t_list[0][11:16], t_list[1][11:16]
+
+        dep = node.get("departureTime") or node.get("std")
+        arr = node.get("arrivalTime") or node.get("sta")
+        if isinstance(dep, str) and isinstance(arr, str) and dep and arr:
+            d_clean = dep[11:16] if len(dep) >= 16 else dep[:5]
+            a_clean = arr[11:16] if len(arr) >= 16 else arr[:5]
+            if ":" in d_clean and ":" in a_clean:
+                return d_clean, a_clean
+
+        for v in node.values():
+            res = extract_ryr_times(v, target_date)
+            if res:
+                return res
+    elif isinstance(node, list):
+        for item in node:
+            res = extract_ryr_times(item, target_date)
+            if res:
+                return res
+    return None
+
+
 def get_operating_schedule(origin, dest, start_date, end_date):
-    """
-    Recupera dal timetable Ryanair un dizionario:
-    { "YYYY-MM-DD": {"std": "HH:MM", "sta": "HH:MM"} }
-    """
+    """Recupera le date operative dal timetable Ryanair."""
     schedule = {}
     cur = date(start_date.year, start_date.month, 1)
     headers = {
@@ -67,10 +99,9 @@ def get_operating_schedule(origin, dest, start_date, end_date):
                         if start_date <= d_obj <= end_date:
                             f0 = flights[0]
                             dt_str = d_obj.strftime("%Y-%m-%d")
-                            schedule[dt_str] = {
-                                "std": str(f0.get("departureTime") or "")[:5],
-                                "sta": str(f0.get("arrivalTime") or "")[:5],
-                            }
+                            dep = str(f0.get("departureTime") or "")[:5]
+                            arr = str(f0.get("arrivalTime") or "")[:5]
+                            schedule[dt_str] = {"std": dep, "sta": arr}
         except Exception as e:
             log(
                 f"[WARN] Timetable {origin}-{dest} "
@@ -123,7 +154,7 @@ def load_existing_ryr(ws):
             continue
         if len(r) == 10:
             r = r[:4] + [""] + r[4:]
-        key = (r[0], r[2])  # (Data_Volo, Rotta)
+        key = (r[0], r[2])
         db[key] = r[:11]
     return db
 
@@ -223,6 +254,13 @@ def scrape_route(browser, origin, dest, date_out, sched_std="", sched_sta=""):
     def on_response(resp):
         try:
             u = resp.url
+            if "availability" in u and resp.status == 200:
+                txt = resp.text()
+                data = json.loads(txt)
+                times_pair = extract_ryr_times(data, date_out)
+                if times_pair:
+                    result["std"], result["sta"] = times_pair
+
             if "seatmap?aircraftModel=" in u:
                 m = re.search(r"aircraftModel=([A-Z0-9]+)", u)
                 if m:
@@ -263,120 +301,3 @@ def scrape_route(browser, origin, dest, date_out, sched_std="", sched_sta=""):
         ).first
         try:
             flight_card.wait_for(state="visible", timeout=12000)
-        except PWTimeout:
-            log(f"[SKIP] {route} {date_out}: nessun volo prenotabile/aperto.")
-            return None
-
-        # Fallback DOM se il timetable non aveva STD/STA
-        if not result["std"] or not result["sta"]:
-            try:
-                card_text = flight_card.inner_text()
-                times = re.findall(r"([0-2]\d:[0-5]\d)", card_text)
-                if not result["std"] and len(times) >= 1:
-                    result["std"] = times[0]
-                if not result["sta"] and len(times) >= 2:
-                    result["sta"] = times[1]
-            except Exception:
-                pass
-
-        flight_card.click()
-        page.wait_for_timeout(1500)
-
-        click_if_visible(
-            page,
-            [
-                '[data-e2e="fare-card--standard"] button',
-                'button:has-text("Basic")',
-            ],
-            timeout=5000,
-        )
-        page.wait_for_timeout(1500)
-
-        click_if_visible(
-            page,
-            [
-                'button[data-e2e="value"]',
-                'button:has-text("Continua con Basic")',
-            ],
-            timeout=3000,
-        )
-        page.wait_for_timeout(1500)
-
-        click_if_visible(
-            page,
-            [
-                '.login-touchpoint__login-later',
-                'button:has-text("Accedi più tardi")',
-            ],
-            timeout=5000,
-        )
-        page.wait_for_timeout(1500)
-
-        title_dd = page.locator(
-            'pax-passenger button.dropdown__toggle, button.dropdown__toggle'
-        ).first
-        title_dd.scroll_into_view_if_needed()
-        title_dd.click(timeout=12000)
-        page.wait_for_timeout(400)
-        page.locator('ry-dropdown-item:has-text("Sig.")').first.click()
-        page.locator('input[id*="name"]').nth(0).fill("Mario")
-        page.locator('input[id*="surname"]').nth(0).fill("Rossi")
-        page.wait_for_timeout(800)
-
-        click_if_visible(
-            page,
-            [
-                'button.continue-flow__button',
-                'button:has-text("Continua")',
-            ],
-            timeout=7000,
-        )
-        page.wait_for_url(re.compile(r".*/seats.*"), timeout=25000)
-        page.wait_for_timeout(4000)
-
-        dom_stats = page.evaluate("""() => {
-            const all = Array.from(document.querySelectorAll('[id^="seat-"]'));
-            const buttons = all.filter(el => el.tagName === 'BUTTON');
-            const nonButtons = all.filter(el => el.tagName !== 'BUTTON');
-            return {
-                total: all.length,
-                available: buttons.length,
-                occupied: nonButtons.length
-            };
-        }""")
-
-        cap = dom_stats["total"] or CAPACITY_BY_MODEL.get(result["model"], 189)
-        occ = (
-            result["occupied"]
-            if result["occupied"] is not None
-            else dom_stats["occupied"]
-        )
-        avail = cap - occ
-
-        result["capacity"] = cap
-        result["occupied"] = occ
-        result["available"] = avail
-        log(
-            f"[OK] {route} {date_out} {result['std']}->{result['sta']} | "
-            f"{occ}/{cap} (Liberi={avail})"
-        )
-        return result
-
-    except Exception as e:
-        log(f"[ERRORE] {route} {date_out}: {e}")
-        return None
-    finally:
-        context.close()
-
-
-def main():
-    now_rome = datetime.now(ROME_TZ)
-    today = now_rome.date()
-    ts_str = now_rome.strftime("%Y-%m-%d %H:%M")
-
-    is_manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-    do_full_winter = is_manual or (now_rome.hour == 6 and now_rome.minute < 30)
-    end_date = WINTER_END if do_full_winter else today
-
-    label = "WINTER COMPLETA" if do_full_winter else "OGGI"
-    log(f"[START] Monitoraggio Ryanair QSR ({label}) - {ts_str}")
