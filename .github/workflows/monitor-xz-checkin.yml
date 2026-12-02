@@ -1,18 +1,14 @@
-name: Monitoraggio Check-in Aeroitalia QSR
+name: Indagine Forense & Monitoraggio Live Aeroitalia
 
 on:
   workflow_dispatch:
   schedule:
-    # Ogni 30 minuti dalle 02:00 alle 21:30 UTC (03:00 - 22:30 ora italiana invernale)
-    - cron: "*/30 2-21 * * *"
-
-concurrency:
-  group: monitor-xz-checkin
-  cancel-in-progress: false
+    - cron: "*/20 * * * *"
 
 jobs:
-  checkin-xz:
+  deep-forensic:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -26,8 +22,8 @@ jobs:
       - name: Install dependencies
         run: pip install requests gspread google-auth
 
-      - name: Run monitor_qsr_navitaire.py (Check-in)
+      - name: Run deep_forensic_xz.py
         env:
           GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
-          MODE: "checkin_only"
-        run: python -u monitor_qsr_navitaire.py
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+        run: python -u deep_forensic_xz.py
