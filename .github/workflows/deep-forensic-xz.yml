@@ -3,7 +3,7 @@ name: Indagine Forense & Monitoraggio Live Aeroitalia
 on:
   workflow_dispatch:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "*/20 * * * *"
 
 jobs:
   deep-forensic:
