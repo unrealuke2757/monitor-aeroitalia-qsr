@@ -138,6 +138,7 @@ def analyze_markets_and_duplicates(sess):
         })
 
     market_state_map = {}
+    qsr_sig_map = {}
     duplicates_rows = []
     dcs_configured_drafts = []
     qsr_db_rows = []
@@ -147,6 +148,9 @@ def analyze_markets_and_duplicates(sess):
         states = sorted({("BOZZA" if x["inActive"] else "ATTIVO") for x in recs})
         combined_state = "+".join(states)
         market_state_map[route] = combined_state
+
+        if route.startswith("QSR-") or route.endswith("-QSR"):
+            qsr_sig_map[route] = " // ".join(x["sig"] for x in recs)
 
         if len(recs) > 1 or len(states) > 1:
             sigs = " // ".join(x["sig"] for x in recs)
@@ -169,6 +173,7 @@ def analyze_markets_and_duplicates(sess):
     )
     return (
         market_state_map,
+        qsr_sig_map,
         duplicates_rows,
         dcs_configured_drafts,
         qsr_db_rows,
@@ -335,7 +340,7 @@ def check_summer_flights_network(sess, db_pairs):
     )
 
     with ThreadPoolExecutor(max_workers=16) as ex:
-        futs = [ex.submit(probe_one, o, d, dt) for (o, d, dt) in tasks]
+        futs = [ex.submit(probe_one, o, d, dt) for (o, d) in pairs_to_check]
         for fut in as_completed(futs):
             res = fut.result()
             if res:
@@ -356,10 +361,10 @@ def check_summer_flights_network(sess, db_pairs):
 
 
 def send_gmail_alert(ts_str, changes):
-    """Invia una mail diretta via Gmail quando cambiano QSR_DAILY o MKT."""
-    watched = [ch for ch in changes if ch[2] in ("QSR_DAILY", "MKT")]
+    """Invia una mail diretta via Gmail quando cambiano QSR_DAILY, QSR_DB_SIG o MKT."""
+    watched = [ch for ch in changes if ch[2] in ("QSR_DAILY", "QSR_DB_SIG", "MKT")]
     if not watched:
-        log("[INFO] Nessuna variazione su QSR_DAILY o MKT: nessuna mail inviata.")
+        log("[INFO] Nessuna variazione su QSR_DAILY, QSR_DB_SIG o MKT: nessuna mail inviata.")
         return
 
     app_password = os.environ.get("GMAIL_APP_PASSWORD", "").strip()
@@ -404,6 +409,7 @@ def update_live_changelog(
     spreadsheet,
     ts_str,
     market_state_map,
+    qsr_sig_map,
     station_state_map,
     flight_summary,
     qsr_daily_summary,
@@ -414,6 +420,8 @@ def update_live_changelog(
     current_kv = {}
     for k, v in market_state_map.items():
         current_kv[f"MKT|{k}"] = v
+    for k, v in qsr_sig_map.items():
+        current_kv[f"QSR_DB_SIG|{k}"] = v
     for k, v in station_state_map.items():
         current_kv[f"STN|{k}"] = v
     for k, v in flight_summary.items():
@@ -587,6 +595,7 @@ def main():
     spreadsheet = get_spreadsheet()
     (
         market_state_map,
+        qsr_sig_map,
         duplicates_rows,
         dcs_configured_drafts,
         qsr_db_rows,
@@ -600,6 +609,7 @@ def main():
         spreadsheet,
         ts_str,
         market_state_map,
+        qsr_sig_map,
         station_state_map,
         flight_summary,
         qsr_daily_summary,
