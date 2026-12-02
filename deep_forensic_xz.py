@@ -1,11 +1,13 @@
 import json
 import os
-import re
+import smtplib
 import sys
 import traceback
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import date, datetime, timedelta
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 from zoneinfo import ZoneInfo
 
 import gspread
@@ -23,6 +25,8 @@ SHEET_NAME = "Monitoraggio_Aeroitalia_QSR"
 TRACE_TAB = "Tracce_Caricamento_XZ"
 CHANGELOG_TAB = "Changelog_Live_XZ"
 STATE_TAB = "Snapshot_Stato_XZ"
+
+ALERT_EMAIL = "unrealuke2757@gmail.com"
 
 INTERLINE_HUBS = {
     "DOH", "AUH", "ATL", "BOS", "DTW", "JFK", "MSP",
@@ -43,7 +47,7 @@ def log(msg):
 
 def make_session(token=None):
     sess = requests.Session()
-    adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12, max_retries=1)
+    adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20, max_retries=1)
     sess.mount("https://", adapter)
     headers = {
         "ocp-apim-subscription-key": SUB_KEY,
@@ -100,7 +104,6 @@ def get_spreadsheet():
 
 
 def analyze_markets_and_duplicates(sess):
-    """Analizza tutti i record markets e rileva eventuali doppi record (Attivo+Bozza)."""
     log("=== 1. AUDIT COMPLETO MARKETS & DUPLICATI DB ===")
     r = sess.get(f"{BASE_DOTREZ}/nsk/v2/resources/markets", timeout=15)
     raw = r.json() if r.status_code == 200 else {}
@@ -148,7 +151,6 @@ def analyze_markets_and_duplicates(sess):
         if len(recs) > 1 or len(states) > 1:
             sigs = " // ".join(x["sig"] for x in recs)
             duplicates_rows.append([route, str(len(recs)), combined_state, sigs])
-            log(f"   [DOPPIO RECORD DB] {route} ({len(recs)} righe): {sigs}")
 
         for x in recs:
             if x["inActive"] and x["lci"] > 0:
@@ -163,9 +165,7 @@ def analyze_markets_and_duplicates(sess):
 
     log(
         f"Totale coppie uniche (no interline): {len(by_pair)} | "
-        f"Coppie simmetriche A/R in DB: {len(all_db_pairs)} | "
-        f"Doppi record: {len(duplicates_rows)} | "
-        f"Bozze con profilo DCS (LCI>0): {len(dcs_configured_drafts)}"
+        f"Coppie simmetriche A/R: {len(all_db_pairs)}"
     )
     return (
         market_state_map,
@@ -177,8 +177,7 @@ def analyze_markets_and_duplicates(sess):
 
 
 def analyze_stations_and_searchmask(sess):
-    """Legge stato delle stazioni Watch e scompone configurations di searchMask."""
-    log("\n=== 2. STATIONS WATCH & DETTAGLIO CONFIGURATIONS SEARCHMASK ===")
+    log("\n=== 2. STATIONS WATCH & SEARCHMASK ===")
     station_state_map = {}
     r_st = sess.get(f"{BASE_DOTREZ}/nsk/v1/resources/stations", timeout=15)
     if r_st.status_code == 200:
@@ -224,24 +223,91 @@ def analyze_stations_and_searchmask(sess):
                                 for m in mkts
                                 if isinstance(m, dict) and m.get("code")
                             )
-        elif isinstance(cfgs, dict):
-            for k, v in cfgs.items():
-                config_rows.append([k, type(v).__name__, str(v)[:120]])
-
-    log(f"   QSR destinazioni esposte in searchMask: {qsr_sm_dests}")
     return station_state_map, config_rows, qsr_sm_dests
 
 
-def check_summer_flights_quick(sess, db_pairs):
-    """Verifica i voli Summer 2027 solo sulle rotte reali del DB markets (A/R)."""
-    log("\n=== 3. VERIFICA VOLI SUMMER 2027 SU MERCATI REALI DB (INCLUSI RITORNI) ===")
-    # Filtra solo coppie dove almeno uno scalo e' in WATCH_STATIONS per restare nei tempi di esecuzione
-    pairs_to_check = [
+def deep_scan_qsr_daily(sess, db_pairs):
+    log("\n=== 3. SCANSIONE GIORNALIERA QSR (2027-05-28 -> 2027-09-15, INCL. LID=0) ===")
+    qsr_pairs = sorted({
         (o, d)
         for (o, d) in db_pairs
-        if (o in WATCH_STATIONS or d in WATCH_STATIONS) and o != d
+        if ("QSR" in (o, d)) and o != d
+    })
+    d0 = date(2027, 5, 28)
+    d1 = date(2027, 9, 15)
+    days = []
+    cur = d0
+    while cur <= d1:
+        days.append(cur.strftime("%Y-%m-%d"))
+        cur += timedelta(days=1)
+
+    url_deep = f"{BASE_DOTREZ}/nsk/v4/availability/search"
+
+    def probe_qsr_day(o, d, dt):
+        payload = {
+            "criteria": [
+                {
+                    "stations": {
+                        "originStationCodes": [o],
+                        "destinationStationCodes": [d],
+                    },
+                    "dates": {"beginDate": dt},
+                    "filters": {
+                        "includeSoldOut": True,
+                        "flightType": "NonStop",
+                    },
+                }
+            ],
+            "passengers": {"types": [{"type": "ADT", "count": 1}]},
+            "codes": {"currencyCode": "EUR"},
+            "taxesAndFees": 2,
+        }
+        try:
+            r = sess.post(url_deep, json=payload, timeout=8)
+            if r.status_code == 200 and '"designator"' in r.text and '"XZ"' in r.text:
+                return (f"{o}-{d}", dt)
+        except Exception:
+            pass
+        return None
+
+    hits = defaultdict(list)
+    tasks = [(o, d, dt) for (o, d) in qsr_pairs for dt in days]
+    log(f"   Esecuzione {len(tasks)} verifiche giornaliere su {len(qsr_pairs)} tratte QSR...")
+
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        futs = [ex.submit(probe_qsr_day, o, d, dt) for (o, d, dt) in tasks]
+        for fut in as_completed(futs):
+            res = fut.result()
+            if res:
+                hits[res[0]].append(res[1])
+
+    qsr_daily_summary = {}
+    for o, d in qsr_pairs:
+        rt = f"{o}-{d}"
+        dts = sorted(set(hits.get(rt, [])))
+        if dts:
+            qsr_daily_summary[rt] = (
+                f"APERTO ({len(dts)} gg: {dts[0]} -> {dts[-1]})"
+            )
+            log(f"   [QSR TROVATO] {rt}: {len(dts)} giorni ({dts[0]} -> {dts[-1]})")
+        else:
+            qsr_daily_summary[rt] = "CHIUSO (0 voli Mag-Set)"
+    return qsr_daily_summary
+
+
+def check_summer_flights_network(sess, db_pairs):
+    log("\n=== 4. VERIFICA VOLI SUMMER 2027 SU TUTTE LE ROTTE DB (8 DATE) ===")
+    pairs_to_check = sorted({(o, d) for (o, d) in db_pairs if o != d})
+    probe_dates = [
+        "2027-03-28",
+        "2027-04-15",
+        "2027-05-16",
+        "2027-06-19",
+        "2027-07-18",
+        "2027-08-15",
+        "2027-09-18",
+        "2027-10-16",
     ]
-    probe_dates = ["2027-04-15", "2027-05-16", "2027-07-18", "2027-08-15"]
     url = f"{BASE_DOTREZ}/nsk/v4/availability/search/simple"
 
     def probe_one(o, d, dt):
@@ -263,9 +329,12 @@ def check_summer_flights_quick(sess, db_pairs):
 
     hits_by_route = defaultdict(list)
     tasks = [(o, d, dt) for (o, d) in pairs_to_check for dt in probe_dates]
-    log(f"   Sondaggio {len(pairs_to_check)} rotte reali DB x {len(probe_dates)} date ({len(tasks)} test)...")
+    log(
+        f"   Sondaggio {len(pairs_to_check)} rotte reali DB x "
+        f"{len(probe_dates)} date ({len(tasks)} test)..."
+    )
 
-    with ThreadPoolExecutor(max_workers=12) as ex:
+    with ThreadPoolExecutor(max_workers=16) as ex:
         futs = [ex.submit(probe_one, o, d, dt) for (o, d, dt) in tasks]
         for fut in as_completed(futs):
             res = fut.result()
@@ -277,7 +346,7 @@ def check_summer_flights_quick(sess, db_pairs):
         rt = f"{o}-{d}"
         dts = sorted(set(hits_by_route.get(rt, [])))
         flight_summary[rt] = (
-            f"APERTO ({len(dts)}/{len(probe_dates)} date campione: {','.join(dts)})"
+            f"APERTO ({len(dts)}/{len(probe_dates)} date: {','.join(dts)})"
             if dts
             else "CHIUSO (0 voli)"
         )
@@ -286,78 +355,59 @@ def check_summer_flights_quick(sess, db_pairs):
     return flight_summary
 
 
-def fetch_wayback_october_content():
-    """Scarica gli snapshot Wayback di Ott-Nov 2026 ed estrae rotte/slug reali."""
-    log("\n=== 4. ESTRAZIONE ROTTE DAGLI SNAPSHOT ARCHIVIATI (OTT - NOV 2026) ===")
-    cdx_url = "https://web.archive.org/cdx/search/cdx"
-    params = {
-        "url": "aeroitalia.com/*",
-        "output": "json",
-        "from": "20261001",
-        "to": "20261130",
-        "fl": "timestamp,original,statuscode,mimetype",
-        "filter": "statuscode:200",
-        "collapse": "urlkey",
-        "limit": "300",
-    }
-    extracted_routes = []
-    seen = set()
+def send_gmail_alert(ts_str, changes):
+    """Invia una mail diretta via Gmail quando cambiano QSR_DAILY o MKT."""
+    watched = [ch for ch in changes if ch[2] in ("QSR_DAILY", "MKT")]
+    if not watched:
+        log("[INFO] Nessuna variazione su QSR_DAILY o MKT: nessuna mail inviata.")
+        return
+
+    app_password = os.environ.get("GMAIL_APP_PASSWORD", "").strip()
+    if not app_password:
+        log("[WARN] GMAIL_APP_PASSWORD non impostata nei Secrets di GitHub.")
+        return
+
+    watched.sort(key=lambda ch: (0 if "QSR" in ch[3] else 1, ch[2], ch[3]))
+    has_qsr = any("QSR" in ch[3] for ch in watched)
+
+    subject = (
+        f"[ALERT QSR] Novita Aeroitalia ({len(watched)} variazioni) - {ts_str}"
+        if has_qsr
+        else f"[ALERT MKT] Variazione mercati Aeroitalia ({len(watched)} diff) - {ts_str}"
+    )
+
+    lines = [
+        f"Rilevate {len(watched)} variazioni sul sistema Aeroitalia ({ts_str}):",
+        "",
+    ]
+    for _, _, cat, target, old_v, new_v in watched:
+        tag = "[QSR]" if "QSR" in target else "[MKT]"
+        lines.append(f"- {tag} {cat} {target}: {old_v} -> {new_v}")
+
+    msg = MIMEMultipart()
+    msg["From"] = ALERT_EMAIL
+    msg["To"] = ALERT_EMAIL
+    msg["Subject"] = subject
+    msg.attach(MIMEText("\n".join(lines), "plain", "utf-8"))
 
     try:
-        r = requests.get(cdx_url, params=params, timeout=20)
-        if r.status_code != 200:
-            return extracted_routes
-        rows = r.json()[1:]
-
-        pages_to_download = []
-        for row in rows:
-            if len(row) < 4:
-                continue
-            ts, orig, _, mime = row[0], row[1], row[2], row[3]
-            low = orig.lower()
-            if any(
-                k in low
-                for k in ("voli-da-", "destinaz", "salerno", "madrid", "praga", "londra")
-            ):
-                dt_fmt = f"{ts[:4]}-{ts[4:6]}-{ts[6:8]} {ts[8:10]}:{ts[10:12]}"
-                if orig not in seen:
-                    seen.add(orig)
-                    extracted_routes.append([dt_fmt, "URL_ARCHIVIATO", orig])
-                if "text/html" in mime and len(pages_to_download) < 4:
-                    pages_to_download.append((ts, dt_fmt, orig))
-
-        for ts, dt_fmt, orig in pages_to_download:
-            raw_wb_url = f"https://web.archive.org/web/{ts}id_/{orig}"
-            try:
-                rp = requests.get(raw_wb_url, timeout=15)
-                if rp.status_code == 200:
-                    html = rp.text
-                    for slug in re.findall(
-                        r"/(?:it|en)/voli-da-[a-z0-9-]+", html, re.I
-                    ):
-                        clean_s = slug.lower()
-                        if clean_s not in seen:
-                            seen.add(clean_s)
-                            extracted_routes.append([
-                                dt_fmt,
-                                f"LINK_IN_{orig.split('aeroitalia.com')[-1]}",
-                                clean_s,
-                            ])
-            except Exception:
-                pass
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:
+            server.starttls()
+            server.login(ALERT_EMAIL, app_password)
+            server.send_message(msg)
+        log(f"[OK] Mail inviata a {ALERT_EMAIL}.")
     except Exception as e:
-        log(f"   [WARN wayback content] {e}")
-
-    log(f"   Totale rotte/URL estratti da archivio Ott-Nov 2026: {len(extracted_routes)}")
-    for er in extracted_routes[:25]:
-        log(f"   [ARCHIVIO] {er[0]} | {er[1]} -> {er[2]}")
-    return extracted_routes
+        log(f"[WARN] Errore invio mail Gmail: {e}")
 
 
 def update_live_changelog(
-    spreadsheet, ts_str, market_state_map, station_state_map, flight_summary
+    spreadsheet,
+    ts_str,
+    market_state_map,
+    station_state_map,
+    flight_summary,
+    qsr_daily_summary,
 ):
-    """Confronta lo stato attuale con l'ultimo snapshot e registra i diff."""
     if spreadsheet is None:
         return []
 
@@ -368,11 +418,13 @@ def update_live_changelog(
         current_kv[f"STN|{k}"] = v
     for k, v in flight_summary.items():
         current_kv[f"FLT|{k}"] = v
+    for k, v in qsr_daily_summary.items():
+        current_kv[f"QSR_DAILY|{k}"] = v
 
     try:
         ws_state = spreadsheet.worksheet(STATE_TAB)
     except gspread.WorksheetNotFound:
-        ws_state = spreadsheet.add_worksheet(title=STATE_TAB, rows=1500, cols=3)
+        ws_state = spreadsheet.add_worksheet(title=STATE_TAB, rows=2000, cols=3)
 
     prev_rows = ws_state.get_all_values()
     prev_kv = {}
@@ -429,13 +481,19 @@ def update_live_changelog(
         pad6([f"1. QSR - REGISTRO VARIAZIONI LIVE (Ultimo check: {ts_str})"]),
         pad6(["Timestamp", "Ambito", "Tipo", "Target", "Prima", "Dopo"]),
     ]
-    for qe in (qsr_events or [[ts_str, "QSR", "CHECK", "Nessuna variazione rispetto al run precedente", "-", "-"]]):
+    for qe in (
+        qsr_events
+        or [[ts_str, "QSR", "CHECK", "Nessuna variazione rispetto al run precedente", "-", "-"]]
+    ):
         chg_mat.append(pad6(qe))
 
     chg_mat.extend([pad6([]), pad6([])])
     chg_mat.append(pad6(["2. TUTTO IL NETWORK - REGISTRO VARIAZIONI LIVE"]))
     chg_mat.append(pad6(["Timestamp", "Ambito", "Tipo", "Target", "Prima", "Dopo"]))
-    for ae in (all_events or [[ts_str, "NETWORK", "CHECK", "Nessuna variazione rispetto al run precedente", "-", "-"]]):
+    for ae in (
+        all_events
+        or [[ts_str, "NETWORK", "CHECK", "Nessuna variazione rispetto al run precedente", "-", "-"]]
+    ):
         chg_mat.append(pad6(ae))
 
     ws_chg.clear()
@@ -456,10 +514,9 @@ def write_traces_sheet(
     qsr_db_rows,
     qsr_sm_dests,
     flight_summary,
+    qsr_daily_summary,
     duplicates_rows,
     dcs_configured_drafts,
-    archived_routes,
-    config_rows,
 ):
     if spreadsheet is None:
         return
@@ -476,41 +533,38 @@ def write_traces_sheet(
         return r[:5]
 
     mat = [
-        pad5([f"1. QSR - STATO COMPLETO DB, SEARCHMASK & VOLI SUMMER ({ts_str})"]),
-        pad5(["Fonte", "Rotta", "Stato_DB", "Parametri_ / _Voli_Summer"]),
+        pad5([f"1. QSR - STATO COMPLETO DB & SCANSIONE GIORNALIERA MAG-SET ({ts_str})"]),
+        pad5(["Fonte", "Rotta", "Stato_DB", "Parametri_DB", "Esito_Scansione_Reale"]),
     ]
     for qr in qsr_db_rows:
         rt = qr[1]
-        flt_st = flight_summary.get(rt, "Non sondato")
-        mat.append(pad5([qr[0], rt, qr[2], f"{qr[3]} | Summer: {flt_st}"]))
+        daily_st = qsr_daily_summary.get(rt, flight_summary.get(rt, "Non sondato"))
+        mat.append(pad5([qr[0], rt, qr[2], qr[3], daily_st]))
     mat.append(
         pad5([
             "SearchMask_QSR",
             f"{len(qsr_sm_dests)} destinazioni",
             ", ".join(qsr_sm_dests),
             "",
+            "",
         ])
     )
 
-    mat.extend([pad5([]), pad5(["2. DOPPI RECORD IN DB MARKETS (ATTIVO + BOZZA)"])])
+    mat.extend([pad5([]), pad5(["2. TUTTE LE ROTTE APERTE RILEVATE SUL SITO (SUMMER 2027)"])])
+    mat.append(pad5(["Rotta", "Stato_Sito"]))
+    for rt in sorted(flight_summary.keys()):
+        if flight_summary[rt].startswith("APERTO"):
+            mat.append(pad5([rt, flight_summary[rt]]))
+
+    mat.extend([pad5([]), pad5(["3. DOPPI RECORD IN DB MARKETS"])])
     mat.append(pad5(["Rotta", "N_Record", "Stati", "Dettaglio_Record"]))
     for dr in (duplicates_rows or [["Nessun doppio record rilevato", "0", "-", "-"]]):
         mat.append(pad5(dr))
 
-    mat.extend([pad5([]), pad5(["3. ROTTE ARCHIVIATE SU AEROITALIA.COM (OTT - NOV 2026)"])])
-    mat.append(pad5(["Data_Snapshot", "Origine_Dato", "URL_o_Slug_Rotta"]))
-    for ar in (archived_routes or [["Nessun dato archiviato", "-", "-"]]):
-        mat.append(pad5(ar))
-
-    mat.extend([pad5([]), pad5(["4. BOZZE DISATTIVATE CON PROFILO DCS (LCI > 0, ES. FCO-IBZ)"])])
+    mat.extend([pad5([]), pad5(["4. BOZZE DISATTIVATE CON PROFILO DCS (LCI > 0)"])])
     mat.append(pad5(["Rotta", "Stato", "Parametri_DCS"]))
     for dc in (dcs_configured_drafts or [["Nessuna", "-", "-"]]):
         mat.append(pad5(dc))
-
-    mat.extend([pad5([]), pad5(["5. CONFIGURATIONS INTERNE SEARCHMASK (51 KB)"])])
-    mat.append(pad5(["Sezione", "Dettaglio", "Campione"]))
-    for cr in (config_rows or [["Nessuna", "-", "-"]]):
-        mat.append(pad5(cr))
 
     ws.clear()
     if len(mat) > ws.row_count:
@@ -538,29 +592,28 @@ def main():
         qsr_db_rows,
         db_pairs,
     ) = analyze_markets_and_duplicates(sess)
-    station_state_map, config_rows, qsr_sm_dests = (
-        analyze_stations_and_searchmask(sess)
-    )
-    flight_summary = check_summer_flights_quick(sess, db_pairs)
-    archived_routes = fetch_wayback_october_content()
+    station_state_map, _, qsr_sm_dests = analyze_stations_and_searchmask(sess)
+    qsr_daily_summary = deep_scan_qsr_daily(sess, db_pairs)
+    flight_summary = check_summer_flights_network(sess, db_pairs)
 
-    update_live_changelog(
+    changes = update_live_changelog(
         spreadsheet,
         ts_str,
         market_state_map,
         station_state_map,
         flight_summary,
+        qsr_daily_summary,
     )
+    send_gmail_alert(ts_str, changes)
     write_traces_sheet(
         spreadsheet,
         ts_str,
         qsr_db_rows,
         qsr_sm_dests,
         flight_summary,
+        qsr_daily_summary,
         duplicates_rows,
         dcs_configured_drafts,
-        archived_routes,
-        config_rows,
     )
 
 
