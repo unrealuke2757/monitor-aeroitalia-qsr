@@ -340,7 +340,7 @@ def check_summer_flights_network(sess, db_pairs):
     )
 
     with ThreadPoolExecutor(max_workers=16) as ex:
-        futs = [ex.submit(probe_one, o, d, dt) for (o, d) in pairs_to_check]
+        futs = [ex.submit(probe_one, o, d, dt) for (o, d, dt) in tasks]
         for fut in as_completed(futs):
             res = fut.result()
             if res:
