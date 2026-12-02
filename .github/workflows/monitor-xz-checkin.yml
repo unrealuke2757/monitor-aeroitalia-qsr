@@ -1,4 +1,4 @@
-name: Indagine Forense & Monitoraggio Live Aeroitalia
+name: Monitoraggio Check-in QSR (Ogni 20 min)
 
 on:
   workflow_dispatch:
@@ -6,9 +6,9 @@ on:
     - cron: "*/20 * * * *"
 
 jobs:
-  deep-forensic:
+  monitor-checkin-qsr:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
 
     steps:
       - name: Checkout repository
@@ -22,8 +22,7 @@ jobs:
       - name: Install dependencies
         run: pip install requests gspread google-auth
 
-      - name: Run deep_forensic_xz.py
+      - name: Run monitor_xz_checkin.py
         env:
           GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
-          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
-        run: python -u deep_forensic_xz.py
+        run: python -u monitor_xz_checkin.py
