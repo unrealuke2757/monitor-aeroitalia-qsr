@@ -3,7 +3,7 @@ name: Indagine Forense & Monitoraggio Live Aeroitalia
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 */3 * * *"
+    - cron: "*/30 * * * *"
 
 jobs:
   deep-forensic:
@@ -25,4 +25,5 @@ jobs:
       - name: Run deep_forensic_xz.py
         env:
           GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
         run: python -u deep_forensic_xz.py
