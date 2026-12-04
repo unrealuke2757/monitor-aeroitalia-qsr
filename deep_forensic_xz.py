@@ -42,6 +42,7 @@ WATCH_STATIONS = {
     "TRN", "TRS", "FCO", "CTA", "OLB", "CAG", "PMO",
     "AHO", "CIY", "LYS", "CFU", "AOK", "VCE", "BLQ",
     "FLR", "BRI", "BDS", "SUF", "TPS", "VRN",
+    "SJJ", "NCE", "MRS",
 }
 
 
