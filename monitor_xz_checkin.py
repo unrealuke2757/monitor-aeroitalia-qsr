@@ -1,28 +1,54 @@
 import json
 import os
+import smtplib
 import sys
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 from zoneinfo import ZoneInfo
 
 import gspread
-import requests
+from curl_cffi import requests as cffi_requests
 from google.oauth2.service_account import Credentials
-from requests.adapters import HTTPAdapter
 
 ROME_TZ = ZoneInfo("Europe/Rome")
-SUB_KEY = "67d318c9d50e453f93860a7600bcb910"
-BASE_DOTREZ = "https://aeroitalia-gateway.azure-api.net/dotrezprod/api"
-BASE_MOBILE = "https://aeroitalia-gateway.azure-api.net/mobileappprod-api/api"
-ANON_TOKEN_URL = f"{BASE_MOBILE}/user/v1/website/anonymousToken"
 
 SHEET_NAME = "Monitoraggio_Aeroitalia_QSR"
-CHECKIN_TAB = "Checkin_Live_QSR"
-SNAPSHOT_TAB = "Checkin_Snapshot_QSR"
+TRACCE_TAB = "Tracce_Caricamento_XZ"
+CHANGELOG_TAB = "Changelog_Live_XZ"
+SNAPSHOT_TAB = "Snapshot_Stato_XZ"
+ALERT_EMAIL = "unrealuke2757@gmail.com"
 
-INTERLINE_HUBS = {"DOH", "AUH", "ATL", "BOS", "DTW", "JFK", "MSP"}
+SUMMER_START = date(2027, 3, 28)
+SUMMER_END = date(2027, 10, 30)
+
+DOTREZ_BASE = "https://booking.aeroitalia.com/api/nsk"
+TOKEN_URL = f"{DOTREZ_BASE}/v1/token"
+STATIONS_URL = f"{DOTREZ_BASE}/v1/resources/stations"
+MARKETS_URL = f"{DOTREZ_BASE}/v1/resources/markets"
+AVAIL_URL = f"{DOTREZ_BASE}/v4/availability/search/simple"
+
+# 65 scali radar extra (inclusi SJJ, NCE, MRS) per intercettare ASSENTE -> BOZZA -> ATTIVA
+WATCH_STATIONS = sorted({
+    "QSR", "SJJ", "NCE", "MRS", "LYS", "PAR", "ORY", "CDG", "BVA", "NTE",
+    "BOD", "TLS", "LIL", "SXB", "MXP", "BGY", "LIN", "FCO", "CIA", "NAP",
+    "CTA", "PMO", "TPS", "CIY", "OLB", "CAG", "AHO", "BRI", "BDS", "BLQ",
+    "FLR", "PSA", "VCE", "TSF", "VRN", "TRN", "GOA", "AOI", "PSR", "SUF",
+    "REG", "PEG", "CUF", "BCN", "MAD", "PMI", "IBZ", "VLC", "AGP", "SVQ",
+    "LGW", "STN", "LTN", "LHR", "BRU", "CRL", "AMS", "BER", "MUC", "FRA",
+    "VIE", "ZRH", "GVA", "BSL", "PRG", "BUD", "OTP", "BCM", "TIA", "ATH",
+})
+
+BASE_HEADERS = {
+    "accept": "application/json, text/plain, */*",
+    "accept-language": "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7",
+    "content-type": "application/json",
+    "origin": "https://booking.aeroitalia.com",
+    "referer": "https://booking.aeroitalia.com/",
+}
 
 
 def log(msg):
@@ -30,66 +56,11 @@ def log(msg):
 
 
 def make_session(token=None):
-    sess = requests.Session()
-    adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12, max_retries=1)
-    sess.mount("https://", adapter)
-    headers = {
-        "ocp-apim-subscription-key": SUB_KEY,
-        "content-type": "application/json",
-        "accept": "*/*",
-        "user-agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/131.0.0.0 Safari/537.36"
-        ),
-        "origin": "https://www.aeroitalia.com",
-        "referer": "https://www.aeroitalia.com/",
-    }
+    sess = cffi_requests.Session(impersonate="chrome124")
+    sess.headers.update(BASE_HEADERS)
     if token:
-        headers["authorization"] = token
-    sess.headers.update(headers)
+        sess.headers["authorization"] = f"Bearer {token}"
     return sess
-
-
-def request_with_backoff(sess, method, url, **kwargs):
-    """Esegue richieste con backoff automatico su 429 o 5xx per evitare rate-limit."""
-    for attempt in range(3):
-        try:
-            r = sess.request(method, url, **kwargs)
-            if r.status_code == 429 or r.status_code >= 500:
-                wait = 2 * (attempt + 1)
-                log(f"   [RETRY {attempt+1}] HTTP {r.status_code} su {url}, attendo {wait}s...")
-                time.sleep(wait)
-                continue
-            return r
-        except requests.RequestException as e:
-            if attempt == 2:
-                raise e
-            time.sleep(2 * (attempt + 1))
-    return None
-
-
-def get_token(sess):
-    for path in ("/nsk/v1/token", "/nsk/v2/token"):
-        r = request_with_backoff(sess, "POST", f"{BASE_DOTREZ}{path}", json={}, timeout=20)
-        if r is not None and r.status_code in (200, 201):
-            d = r.json()
-            tok = d.get("data", {}).get("token") or d.get("token")
-            if tok:
-                return tok
-
-    r_anon = request_with_backoff(sess, "POST", ANON_TOKEN_URL, json={}, timeout=20)
-    if r_anon is not None and r_anon.ok:
-        d = r_anon.json()
-        for k in ("dotrezToken", "nskToken", "accessToken", "token"):
-            val = d.get(k) or (
-                d.get("data", {}).get(k)
-                if isinstance(d.get("data"), dict)
-                else None
-            )
-            if val:
-                return val
-    raise RuntimeError("Token DotRez non ottenuto.")
 
 
 def get_spreadsheet():
@@ -105,148 +76,272 @@ def get_spreadsheet():
     return gspread.authorize(creds).open(SHEET_NAME)
 
 
-def fetch_qsr_checkin_markets(sess):
-    """Estrae tutte le rotte QSR dal DB markets con parametri check-in completi."""
-    log("=== 1. CONTROLLO PARAMETRI CHECK-IN & MERCATI QSR ===")
-    r = request_with_backoff(sess, "GET", f"{BASE_DOTREZ}/nsk/v2/resources/markets", timeout=15)
-    raw = r.json() if (r is not None and r.status_code == 200) else {}
-    items = raw.get("data") if isinstance(raw, dict) else raw
+def safe_ws_update(ws, mat, col_end_letter):
+    for attempt in range(3):
+        try:
+            ws.clear()
+            if len(mat) > ws.row_count:
+                ws.add_rows(len(mat) - ws.row_count + 50)
+            ws.update(
+                values=mat,
+                range_name=f"A1:{col_end_letter}{len(mat)}",
+                value_input_option="USER_ENTERED",
+            )
+            return True
+        except Exception as e:
+            wait = 3 * (attempt + 1)
+            log(f"   [WARN Sheets retry {attempt + 1}/3] {e} — attendo {wait}s...")
+            time.sleep(wait)
+    log(f"   [ERRORE] Impossibile aggiornare '{ws.title}' dopo 3 tentativi.")
+    return False
 
-    qsr_markets = {}
-    qsr_pairs = set()
 
-    for it in items or []:
-        if not isinstance(it, dict):
+def get_dotrez_token():
+    log("=== 1. AUTENTICAZIONE ANONIMA DOTREZ (AEROITALIA) ===")
+    sess = make_session()
+    r = sess.post(TOKEN_URL, json={}, timeout=20, verify=False)
+    log(f"   POST {TOKEN_URL} -> HTTP {r.status_code} (verify=False)")
+    if r.status_code not in (200, 201):
+        raise RuntimeError(f"Impossibile ottenere token DotRez: HTTP {r.status_code} - {r.text[:200]}")
+    body = r.json()
+    token = (body.get("data") or {}).get("token") or body.get("token")
+    if not token:
+        raise RuntimeError("Token non trovato nella risposta DotRez.")
+    log("   [OK] Token DotRez acquisito.")
+    return token
+
+
+def fetch_stations_and_markets(sess):
+    log("\n=== 2. SCANSIONE ANAGRAFICA STAZIONI & MERCATI ===")
+    r_stn = sess.get(STATIONS_URL, timeout=20, verify=False)
+    log(f"   GET {STATIONS_URL} -> HTTP {r_stn.status_code}")
+    stations_raw = (r_stn.json().get("data") or {}).get("values") if r_stn.status_code == 200 else []
+    if not isinstance(stations_raw, list):
+        stations_raw = r_stn.json().get("data") or [] if r_stn.status_code == 200 else []
+
+    all_stations = {}
+    for st in stations_raw:
+        if not isinstance(st, dict):
             continue
-        o = str(it.get("locationCode") or "").upper()
-        d = str(it.get("travelLocationCode") or "").upper()
-        if len(o) != 3 or len(d) != 3:
+        code = str(st.get("stationCode") or st.get("code") or "").upper()
+        if len(code) == 3:
+            all_stations[code] = st
+
+    r_mkt = sess.get(MARKETS_URL, timeout=20, verify=False)
+    log(f"   GET {MARKETS_URL} -> HTTP {r_mkt.status_code}")
+    markets_raw = (r_mkt.json().get("data") or {}).get("values") if r_mkt.status_code == 200 else []
+    if not isinstance(markets_raw, list):
+        markets_raw = r_mkt.json().get("data") or [] if r_mkt.status_code == 200 else []
+
+    active_stations_in_markets = set()
+    qsr_markets = set()
+    for m in markets_raw:
+        if not isinstance(m, dict):
             continue
-        if o in INTERLINE_HUBS or d in INTERLINE_HUBS:
-            continue
-        if "QSR" not in (o, d):
-            continue
+        o = str(m.get("origin") or m.get("locationCode") or "").upper()
+        d = str(m.get("destination") or m.get("travelLocationCode") or "").upper()
+        if len(o) == 3 and len(d) == 3:
+            active_stations_in_markets.add(o)
+            active_stations_in_markets.add(d)
+            if "QSR" in (o, d):
+                qsr_markets.add((o, d))
 
-        rt = f"{o}-{d}"
-        qsr_pairs.add((o, d))
-        inactive = bool(it.get("inActive"))
-        eci_from = int(it.get("earliestCheckInFrom") or 0)
-        eci_to = int(it.get("earliestCheckInTo") or 0)
-        lci_from = int(it.get("latestCheckInFrom") or 0)
-        lci_to = int(it.get("latestCheckInTo") or 0)
-        tax = int(it.get("includesTaxesAndFees") or 0)
+    # Classifica le stazioni radar: ASSENTE / BOZZA (in anagrafica ma 0 mercati) / ATTIVA (in mercati)
+    radar_status = {}
+    for code in WATCH_STATIONS:
+        if code in active_stations_in_markets:
+            st_label = "ATTIVA"
+        elif code in all_stations:
+            st_label = "BOZZA"
+        else:
+            st_label = "ASSENTE"
+        radar_status[code] = st_label
 
-        stato = "BOZZA" if inactive else "ATTIVO"
-        sig = f"{stato} | ECI={eci_from}/{eci_to} | LCI={lci_from}/{lci_to} | Tax={tax}"
-        qsr_markets[rt] = sig
-        log(f"   [QSR MKT] {rt}: {sig}")
+    bozze = [c for c, s in radar_status.items() if s == "BOZZA"]
+    attive = [c for c, s in radar_status.items() if s == "ATTIVA"]
+    log(f"   Stazioni radar ATTIVE ({len(attive)}): {attive}")
+    log(f"   Stazioni radar in BOZZA ({len(bozze)}): {bozze}")
+    log(f"   Mercati QSR attivi ({len(qsr_markets)}): {sorted([f'{o}-{d}' for o, d in qsr_markets])}")
+    return radar_status, sorted(qsr_markets)
 
-    return qsr_markets, sorted(qsr_pairs)
+
+def iter_dates(d_start, d_end):
+    cur = d_start
+    while cur <= d_end:
+        yield cur.strftime("%Y-%m-%d")
+        cur += timedelta(days=1)
 
 
-def scan_qsr_checkin_window_flights(sess, qsr_pairs):
-    """Controlla i voli QSR nei prossimi 3 giorni (finestra check-in attiva, incl. Sold Out)."""
-    log("\n=== 2. CONTROLLO VOLI QSR IN FINESTRA CHECK-IN (OGGI + 2 GIORNI) ===")
-    today = datetime.now(ROME_TZ).date()
-    dates_window = [(today + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(3)]
-    url = f"{BASE_DOTREZ}/nsk/v4/availability/search"
+def scan_qsr_summer27_lid0(token, qsr_markets):
+    """Scansione giornaliera Summer 2027 sui mercati QSR con includeSoldOut=true per intercettare voli a LID=0."""
+    log(f"\n=== 3. SCANSIONE GIORNALIERA SUMMER 2027 QSR (LID=0 INCLUSI: {SUMMER_START} -> {SUMMER_END}) ===")
+    if not qsr_markets:
+        log("   Nessun mercato QSR presente in DotRez.")
+        return {}, []
 
-    def probe_day(o, d, dt):
+    all_days = list(iter_dates(SUMMER_START, SUMMER_END))
+    summary = {}
+    tracce_rows = []
+
+    def probe_day(o, d, dt_str):
         payload = {
-            "criteria": [
-                {
-                    "stations": {
-                        "originStationCodes": [o],
-                        "destinationStationCodes": [d],
-                    },
-                    "dates": {"beginDate": dt},
-                    "filters": {
-                        "includeSoldOut": True,
-                        "flightType": "NonStop",
-                    },
-                }
-            ],
+            "origin": o,
+            "destination": d,
+            "beginDate": dt_str,
             "passengers": {"types": [{"type": "ADT", "count": 1}]},
-            "codes": {"currencyCode": "EUR"},
-            "taxesAndFees": 2,
+            "codes": {"currency": "EUR"},
+            "filters": {
+                "includeSoldOut": True,
+                "fareTypes": ["R"],
+            },
         }
         try:
-            r = request_with_backoff(sess, "POST", url, json=payload, timeout=10)
-            if r is None or r.status_code != 200 or '"designator"' not in r.text:
+            sess = make_session(token)
+            r = sess.post(AVAIL_URL, json=payload, timeout=15, verify=False)
+            if r.status_code != 200:
                 return None
-
-            flights_found = []
-            seen = set()
-
-            def walk(node, ctx):
-                if isinstance(node, dict):
-                    legs = node.get("legs")
-                    if isinstance(legs, list) and len(legs) > 1:
-                        return
-                    nc = dict(ctx)
-                    des = node.get("designator")
-                    if isinstance(des, dict):
-                        if des.get("origin"):
-                            nc["orig"] = str(des["origin"]).upper()
-                        if des.get("destination"):
-                            nc["dest"] = str(des["destination"]).upper()
-                        if des.get("departure"):
-                            nc["std"] = des["departure"][11:16]
-                        if des.get("arrival"):
-                            nc["sta"] = des["arrival"][11:16]
-                    ident = node.get("identifier")
-                    if isinstance(ident, dict) and ident.get("identifier"):
-                        cc = str(ident.get("carrierCode") or "").upper()
-                        nc["cc"] = cc
-                        nc["fn"] = f"{cc}{ident['identifier']}"
-
-                    if (
-                        nc.get("cc") == "XZ"
-                        and nc.get("orig") == o
-                        and nc.get("dest") == d
-                        and nc.get("std")
-                    ):
-                        label = f"{nc['fn']} ({nc['std']}->{nc.get('sta', '')})"
-                        if label not in seen:
-                            seen.add(label)
-                            flights_found.append(label)
-                    for v in node.values():
-                        walk(v, nc)
-                elif isinstance(node, list):
-                    for item in node:
-                        walk(item, ctx)
-
-            walk(r.json(), {})
-            if flights_found:
-                return (f"{o}-{d}|{dt}", ", ".join(sorted(flights_found)))
+            data = r.json().get("data") or {}
+            results = data.get("results") or []
+            day_flights = []
+            for res in results:
+                for trip in res.get("trips") or []:
+                    for j_list in (trip.get("journeysAvailableByMarket") or {}).values():
+                        for j in j_list or []:
+                            des = j.get("designator") or {}
+                            std = str(des.get("departure") or "")[11:16]
+                            sta = str(des.get("arrival") or "")[11:16]
+                            segs = j.get("segments") or []
+                            fnum = ""
+                            if segs:
+                                ident = segs[0].get("identifier") or {}
+                                fnum = f"{ident.get('carrierCode', 'XZ')}{ident.get('identifier', '')}"
+                            fares = j.get("fares") or []
+                            is_lid0 = len(fares) == 0
+                            day_flights.append({
+                                "date": dt_str,
+                                "route": f"{o}-{d}",
+                                "flight": fnum,
+                                "std": std,
+                                "sta": sta,
+                                "lid0": is_lid0,
+                            })
+            return day_flights if day_flights else None
         except Exception:
-            pass
-        return None
+            return None
 
-    tasks = [(o, d, dt) for (o, d) in qsr_pairs for dt in dates_window]
-    active_flights = {}
+    for o, d in qsr_markets:
+        rt = f"{o}-{d}"
+        open_dates = []
+        lid0_dates = []
+        with ThreadPoolExecutor(max_workers=10) as ex:
+            futs = [ex.submit(probe_day, o, d, dt) for dt in all_days]
+            for fut in as_completed(futs):
+                res = fut.result()
+                if res:
+                    for flt in res:
+                        if flt["lid0"]:
+                            lid0_dates.append(flt["date"])
+                        else:
+                            open_dates.append(flt["date"])
+                        tracce_rows.append([
+                            flt["route"],
+                            flt["date"],
+                            flt["flight"],
+                            f"{flt['std']}->{flt['sta']}",
+                            "LID=0 (CHIUSO/BOZZA)" if flt["lid0"] else "IN VENDITA",
+                        ])
 
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        futs = [ex.submit(probe_day, o, d, dt) for (o, d, dt) in tasks]
-        for fut in as_completed(futs):
-            res = fut.result()
-            if res:
-                active_flights[res[0]] = res[1]
-                log(f"   [VOLO CHECK-IN] {res[0]} -> {res[1]}")
+        open_u = sorted(set(open_dates))
+        lid0_u = sorted(set(lid0_dates))
+        if open_u or lid0_u:
+            parts = []
+            if open_u:
+                parts.append(f"VENDITA: {len(open_u)}gg ({open_u[0]}->{open_u[-1]})")
+            if lid0_u:
+                parts.append(f"LID=0: {len(lid0_u)}gg ({lid0_u[0]}->{lid0_u[-1]})")
+            summary[rt] = " | ".join(parts)
+        else:
+            summary[rt] = "CHIUSO (0 voli S27)"
+        log(f"   [XZ] {rt}: {summary[rt]}")
 
-    return active_flights, dates_window
+    tracce_rows.sort(key=lambda r: (r[0], r[1], r[2]))
+    return summary, tracce_rows
 
 
-def update_sheets_and_diff(spreadsheet, ts_str, qsr_markets, active_flights, dates_window):
+def send_gmail_alert(ts_str, changes):
+    if not changes:
+        log("[INFO] Nessuna variazione Aeroitalia: nessuna mail inviata.")
+        return
+
+    # Include variazioni QSR + qualsiasi cambio stato stazioni (es. BOZZA -> ATTIVA)
+    alert_changes = []
+    for row in changes:
+        _, tipo, target, old_v, new_v = row
+        tipo_u = str(tipo).upper()
+        old_u = str(old_v).upper()
+        new_u = str(new_v).upper()
+
+        is_station_transition = (
+            any(tag in tipo_u for tag in ("STN", "STATION", "WATCH", "RADAR"))
+            or "BOZZA" in old_u
+            or "BOZZA" in new_u
+            or "ATTIVA" in old_u
+            or "ATTIVA" in new_u
+        )
+        is_qsr_change = "QSR" in str(target).upper() or "QSR" in tipo_u
+
+        if is_station_transition or is_qsr_change:
+            alert_changes.append(row)
+
+    if not alert_changes:
+        log("[INFO] Nessuna variazione rilevante (QSR o BOZZA/ATTIVA): nessuna mail inviata.")
+        return
+
+    app_password = os.environ.get("GMAIL_APP_PASSWORD", "").strip()
+    if not app_password:
+        log("[WARN] GMAIL_APP_PASSWORD non impostata nei Secrets di GitHub.")
+        return
+
+    has_activation = any(
+        "BOZZA" in str(r[3]).upper() and "ATTIVA" in str(r[4]).upper()
+        for r in alert_changes
+    )
+    prefix = "[!!! ATTIVAZIONE AEROITALIA !!!]" if has_activation else "[ALERT AEROITALIA QSR]"
+    subject = f"{prefix} {len(alert_changes)} variazioni rilevate - {ts_str}"
+
+    lines = [
+        f"Rilevate {len(alert_changes)} variazioni Aeroitalia alle {ts_str}:",
+        "",
+    ]
+    for _, tipo, target, old_v, new_v in alert_changes:
+        lines.append(f"- [{tipo}] {target}: {old_v} -> {new_v}")
+
+    msg = MIMEMultipart()
+    msg["From"] = ALERT_EMAIL
+    msg["To"] = ALERT_EMAIL
+    msg["Subject"] = subject
+    msg.attach(MIMEText("\n".join(lines), "plain", "utf-8"))
+
+    try:
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:
+            server.starttls()
+            server.login(ALERT_EMAIL, app_password)
+            server.send_message(msg)
+        log(f"[OK] Mail inviata a {ALERT_EMAIL} ({len(alert_changes)} variazioni).")
+    except Exception as e:
+        log(f"[WARN] Errore invio mail Gmail: {e}")
+
+
+def update_sheets_and_diff(spreadsheet, ts_str, radar_status, qsr_summary, tracce_rows):
     if spreadsheet is None:
         log("[INFO] GOOGLE_CREDENTIALS_JSON non impostato.")
         return []
 
     current_kv = {}
-    for rt, sig in qsr_markets.items():
-        current_kv[f"MKT_CI|{rt}"] = sig
-    for k, val in active_flights.items():
-        current_kv[f"FLT_CI|{k}"] = val
+    for code, st in sorted(radar_status.items()):
+        current_kv[f"XZ_RADAR|{code}"] = st
+    for rt, val in sorted(qsr_summary.items()):
+        current_kv[f"XZ_QSR|{rt}"] = val
 
     try:
         ws_snap = spreadsheet.worksheet(SNAPSHOT_TAB)
@@ -264,72 +359,58 @@ def update_sheets_and_diff(spreadsheet, ts_str, qsr_markets, active_flights, dat
             if old_v != new_v:
                 tipo, target = k.split("|", 1)
                 changes.append([ts_str, tipo, target, old_v, new_v])
-                log(f"   [DIFF] [{tipo}] {target}: {old_v} -> {new_v}")
+                log(f"   [DIFF XZ] [{tipo}] {target}: {old_v} -> {new_v}")
+
+    send_gmail_alert(ts_str, changes)
 
     snap_mat = [["Chiave", "Valore", "Aggiornato"]] + [
         [k, current_kv[k], ts_str] for k in sorted(current_kv.keys())
     ]
-    ws_snap.clear()
-    ws_snap.update(values=snap_mat, range_name=f"A1:C{len(snap_mat)}", value_input_option="USER_ENTERED")
+    safe_ws_update(ws_snap, snap_mat, "C")
 
+    # Aggiorna Changelog_Live_XZ
     try:
-        ws_live = spreadsheet.worksheet(CHECKIN_TAB)
+        ws_chg = spreadsheet.worksheet(CHANGELOG_TAB)
     except gspread.WorksheetNotFound:
-        ws_live = spreadsheet.add_worksheet(title=CHECKIN_TAB, rows=500, cols=5)
+        ws_chg = spreadsheet.add_worksheet(title=CHANGELOG_TAB, rows=1000, cols=5)
 
-    def pad5(row):
-        r = list(row)
-        while len(r) < 5:
-            r.append("")
-        return r[:5]
-
-    mat = [
-        pad5([f"MONITORAGGIO CHECK-IN QSR (Ultimo controllo: {ts_str})"]),
-        pad5(["1. STATO MERCATI & PARAMETRI CHECK-IN QSR"]),
-        pad5(["Rotta", "Configurazione_CheckIn_DB"]),
-    ]
-    for rt in sorted(qsr_markets.keys()):
-        mat.append(pad5([rt, qsr_markets[rt]]))
-
-    mat.extend([
-        pad5([]),
-        pad5([f"2. VOLI QSR IN FINESTRA CHECK-IN ({dates_window[0]} -> {dates_window[-1]})"]),
-        pad5(["Rotta_Data", "Voli_Rilevati"]),
-    ])
-    if active_flights:
-        for k in sorted(active_flights.keys()):
-            mat.append(pad5([k, active_flights[k]]))
-    else:
-        mat.append(pad5(["Nessun volo QSR rilevato nei prossimi 3 giorni", "-"]))
-
-    mat.extend([
-        pad5([]),
-        pad5(["3. ULTIME VARIAZIONI RILEVATE"]),
-        pad5(["Timestamp", "Tipo", "Target", "Prima", "Dopo"]),
-    ])
     if changes:
-        for ch in changes:
-            mat.append(pad5(ch))
-    else:
-        mat.append(pad5([ts_str, "CHECK", "Nessuna variazione", "-", "-"]))
+        existing = ws_chg.get_all_values()
+        if not existing:
+            ws_chg.append_row(["Timestamp", "Tipo", "Target", "Prima", "Dopo"])
+        ws_chg.append_rows(changes, value_input_option="USER_ENTERED")
+        log(f"[OK] Aggiunte {len(changes)} righe a '{CHANGELOG_TAB}'.")
 
-    ws_live.clear()
-    ws_live.update(values=mat, range_name=f"A1:E{len(mat)}", value_input_option="USER_ENTERED")
-    log(f"[OK] Aggiornato '{CHECKIN_TAB}' ({len(changes)} variazioni).")
+    # Aggiorna Tracce_Caricamento_XZ
+    try:
+        ws_tr = spreadsheet.worksheet(TRACCE_TAB)
+    except gspread.WorksheetNotFound:
+        ws_tr = spreadsheet.add_worksheet(title=TRACCE_TAB, rows=2000, cols=5)
+
+    tr_mat = [
+        [f"TRACCE CARICAMENTO AEROITALIA QSR S27 (Ultimo check: {ts_str})", "", "", "", ""],
+        ["Rotta", "Data", "Volo", "Orario", "Stato_LID"],
+    ]
+    if tracce_rows:
+        tr_mat.extend(tracce_rows)
+    else:
+        tr_mat.append(["Nessun volo Summer 2027 rilevato su QSR", "-", "-", "-", "-"])
+
+    if safe_ws_update(ws_tr, tr_mat, "E"):
+        log(f"[OK] Aggiornato '{TRACCE_TAB}' ({len(tracce_rows)} voli tracciati).")
     return changes
 
 
 def main():
     ts_str = datetime.now(ROME_TZ).strftime("%Y-%m-%d %H:%M")
-    sess = make_session()
-    token = get_token(sess)
-    sess.headers.update({"authorization": token})
-    log(f"[OK] Token ottenuto ({ts_str})\n")
-
+    log(f"[START] Deep Forensic Aeroitalia QSR ({ts_str})\n")
     spreadsheet = get_spreadsheet()
-    qsr_markets, qsr_pairs = fetch_qsr_checkin_markets(sess)
-    active_flights, dates_window = scan_qsr_checkin_window_flights(sess, qsr_pairs)
-    update_sheets_and_diff(spreadsheet, ts_str, qsr_markets, active_flights, dates_window)
+
+    token = get_dotrez_token()
+    sess = make_session(token)
+    radar_status, qsr_markets = fetch_stations_and_markets(sess)
+    qsr_summary, tracce_rows = scan_qsr_summer27_lid0(token, qsr_markets)
+    update_sheets_and_diff(spreadsheet, ts_str, radar_status, qsr_summary, tracce_rows)
 
 
 if __name__ == "__main__":
