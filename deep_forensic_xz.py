@@ -51,7 +51,8 @@ SUMMER_END = date(2027, 10, 30)
 # (booking.aeroitalia.com ha il certificato scaduto: la vecchia versione andava avanti solo con verify=False)
 SUB_KEY = "67d318c9d50e453f93860a7600bcb910"
 BASE = "https://aeroitalia-gateway.azure-api.net/dotrezprod/api/nsk"
-TOKEN_URL = f"{BASE}/v1/token"
+TOKEN_URLS = (f"{BASE}/v1/token", f"{BASE}/v2/token")
+ANON_TOKEN_URL = "https://aeroitalia-gateway.azure-api.net/mobileappprod-api/api/user/v1/website/anonymousToken"
 STATIONS_URL = f"{BASE}/v1/resources/stations"
 MARKETS_URL = f"{BASE}/v1/resources/markets"
 AVAIL_URL = f"{BASE}/v4/availability/search/simple"
@@ -109,16 +110,30 @@ def new_session(token=None):
 
 
 def get_token():
-    r = new_session().post(TOKEN_URL, json={}, timeout=20)
-    log(f"token -> HTTP {r.status_code}")
+    """Stessa sequenza di monitor_qsr_navitaire.py: token DotRez, altrimenti token anonimo del sito."""
+    s = new_session()
+    for url in TOKEN_URLS:
+        r = s.post(url, json={}, timeout=20)
+        log(f"token {url.rsplit('/', 2)[-2]} -> HTTP {r.status_code}")
+        if is_blocked(r):
+            raise Blocked("token")
+        if r.status_code in (200, 201):
+            body = r.json()
+            tok = (body.get("data") or {}).get("token") or body.get("token")
+            if tok:
+                return tok
+    r = s.post(ANON_TOKEN_URL, json={}, timeout=20)
+    log(f"token anonimo -> HTTP {r.status_code}")
     if is_blocked(r):
         raise Blocked("token")
-    r.raise_for_status()
-    body = r.json()
-    tok = (body.get("data") or {}).get("token") or body.get("token")
-    if not tok:
-        raise RuntimeError("token non presente nella risposta")
-    return tok
+    if r.ok:
+        body = r.json()
+        data = body.get("data") if isinstance(body.get("data"), dict) else {}
+        for k in ("dotrezToken", "nskToken", "accessToken", "token"):
+            tok = body.get(k) or data.get(k)
+            if tok:
+                return tok
+    raise RuntimeError("nessun token valido")
 
 
 def get_values(sess, url):
@@ -135,9 +150,19 @@ def get_values(sess, url):
     return data
 
 
+# rotte QSR lette comunque se l'elenco dei mercati non è disponibile
+QSR_ROUTES_FALLBACK = [(a, b) for x in ("LIN", "MXP", "GOA", "TRS", "TRN") for a, b in (("QSR", x), (x, "QSR"))]
+
+
 def read_radar(sess):
-    stations = get_values(sess, STATIONS_URL)
-    markets = get_values(sess, MARKETS_URL)
+    try:
+        stations = get_values(sess, STATIONS_URL)
+        markets = get_values(sess, MARKETS_URL)
+    except Blocked:
+        raise
+    except Exception as e:
+        log(f"elenco stazioni/mercati non leggibile ({e}): radar saltato, si controllano le rotte QSR note")
+        return None, QSR_ROUTES_FALLBACK
     known = {str(s.get("stationCode") or s.get("code") or "").upper() for s in stations if isinstance(s, dict)}
     active, qsr = set(), set()
     for m in markets:
@@ -152,7 +177,7 @@ def read_radar(sess):
     radar = {c: ("ATTIVA" if c in active else "BOZZA" if c in known else "ASSENTE") for c in WATCH_STATIONS}
     log(f"stazioni attive: {sum(v == 'ATTIVA' for v in radar.values())} · in bozza: {[c for c, v in radar.items() if v == 'BOZZA']}")
     log(f"mercati QSR: {sorted(f'{o}-{d}' for o, d in qsr)}")
-    return radar, sorted(qsr)
+    return radar, (sorted(qsr) or QSR_ROUTES_FALLBACK)
 
 
 def probe_day(sess, o, d, day):
@@ -322,8 +347,9 @@ def save(sh, ts, status, radar=None, summary=None, rows=None, unread=()):
     cur = dict(prev)
     cur["_STATO|ultimo_giro"] = f"{status} · {ts}"
     changes = []
-    if radar is not None:
-        cur.update({f"XZ_RADAR|{c}": v for c, v in radar.items()})
+    if summary is not None:
+        if radar:
+            cur.update({f"XZ_RADAR|{c}": v for c, v in radar.items()})
         cur.update({f"XZ_QSR|{rt}": v for rt, v in summary.items()})
         # le rotte non lette restano col valore precedente (nessuna variazione)
         cur["_STATO|formato"] = "v2"
