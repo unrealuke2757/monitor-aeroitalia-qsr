@@ -54,8 +54,15 @@ def log(msg):
     print(msg, flush=True)
 
 
+def get_proxies():
+    proxy_url = os.environ.get("XZ_PROXY_URL", "").strip()
+    if not proxy_url:
+        return None
+    return {"http": proxy_url, "https": proxy_url}
+
+
 def make_session(token=None):
-    sess = cffi_requests.Session(impersonate="chrome124")
+    sess = cffi_requests.Session(impersonate="chrome131")
     sess.headers.update(BASE_HEADERS)
     if token:
         sess.headers["authorization"] = f"Bearer {token}"
@@ -98,10 +105,19 @@ def safe_ws_update(ws, mat, col_end_letter):
 def get_dotrez_token():
     log("=== 1. AUTENTICAZIONE ANONIMA DOTREZ (AEROITALIA) ===")
     sess = make_session()
-    r = sess.post(TOKEN_URL, json={}, timeout=20, verify=False)
+    proxies = get_proxies()
+    if proxies:
+        log("   [INFO] Uso proxy configurato tramite XZ_PROXY_URL.")
+    r = sess.post(TOKEN_URL, json={}, timeout=20, verify=False, proxies=proxies)
     log(f"   POST {TOKEN_URL} -> HTTP {r.status_code} (verify=False)")
+
+    if r.status_code == 403 and "Just a moment" in r.text:
+        log("   [BLOCCO CF 403] Cloudflare ha bloccato l'IP del runner con challenge JS.")
+        return None
+
     if r.status_code not in (200, 201):
         raise RuntimeError(f"Impossibile ottenere token DotRez: HTTP {r.status_code} - {r.text[:200]}")
+
     body = r.json()
     token = (body.get("data") or {}).get("token") or body.get("token")
     if not token:
@@ -112,7 +128,8 @@ def get_dotrez_token():
 
 def fetch_stations_and_markets(sess):
     log("\n=== 2. SCANSIONE ANAGRAFICA STAZIONI & MERCATI ===")
-    r_stn = sess.get(STATIONS_URL, timeout=20, verify=False)
+    proxies = get_proxies()
+    r_stn = sess.get(STATIONS_URL, timeout=20, verify=False, proxies=proxies)
     log(f"   GET {STATIONS_URL} -> HTTP {r_stn.status_code}")
     stations_raw = (r_stn.json().get("data") or {}).get("values") if r_stn.status_code == 200 else []
     if not isinstance(stations_raw, list):
@@ -126,7 +143,7 @@ def fetch_stations_and_markets(sess):
         if len(code) == 3:
             all_stations[code] = st
 
-    r_mkt = sess.get(MARKETS_URL, timeout=20, verify=False)
+    r_mkt = sess.get(MARKETS_URL, timeout=20, verify=False, proxies=proxies)
     log(f"   GET {MARKETS_URL} -> HTTP {r_mkt.status_code}")
     markets_raw = (r_mkt.json().get("data") or {}).get("values") if r_mkt.status_code == 200 else []
     if not isinstance(markets_raw, list):
@@ -177,6 +194,7 @@ def scan_qsr_summer27_lid0(token, qsr_markets):
         return {}, []
 
     all_days = list(iter_dates(SUMMER_START, SUMMER_END))
+    proxies = get_proxies()
     summary = {}
     tracce_rows = []
 
@@ -194,7 +212,7 @@ def scan_qsr_summer27_lid0(token, qsr_markets):
         }
         try:
             sess = make_session(token)
-            r = sess.post(AVAIL_URL, json=payload, timeout=15, verify=False)
+            r = sess.post(AVAIL_URL, json=payload, timeout=15, verify=False, proxies=proxies)
             if r.status_code != 200:
                 return None
             data = r.json().get("data") or {}
@@ -328,6 +346,23 @@ def send_gmail_alert(ts_str, changes):
         log(f"[WARN] Errore invio mail Gmail: {e}")
 
 
+def record_blocked_status(spreadsheet, ts_str):
+    if spreadsheet is None:
+        return
+    try:
+        ws_chg = spreadsheet.worksheet(CHANGELOG_TAB)
+    except gspread.WorksheetNotFound:
+        ws_chg = spreadsheet.add_worksheet(title=CHANGELOG_TAB, rows=1000, cols=5)
+    existing = ws_chg.get_all_values()
+    if not existing:
+        ws_chg.append_row(["Timestamp", "Tipo", "Target", "Prima", "Dopo"])
+    ws_chg.append_row(
+        [ts_str, "STATUS_XZ", "DOTREZ_TOKEN", "OK", "BLOCKED_CF_403"],
+        value_input_option="USER_ENTERED",
+    )
+    log(f"[OK] Registrato stato BLOCKED_CF_403 su '{CHANGELOG_TAB}'.")
+
+
 def update_sheets_and_diff(spreadsheet, ts_str, radar_status, qsr_summary, tracce_rows):
     if spreadsheet is None:
         log("[INFO] GOOGLE_CREDENTIALS_JSON non impostato.")
@@ -401,6 +436,10 @@ def main():
     spreadsheet = get_spreadsheet()
 
     token = get_dotrez_token()
+    if not token:
+        record_blocked_status(spreadsheet, ts_str)
+        return
+
     sess = make_session(token)
     radar_status, qsr_markets = fetch_stations_and_markets(sess)
     qsr_summary, tracce_rows = scan_qsr_summer27_lid0(token, qsr_markets)
