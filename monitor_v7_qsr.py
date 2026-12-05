@@ -4,6 +4,7 @@ import smtplib
 import sys
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -23,10 +24,24 @@ ALERT_EMAIL = "unrealuke2757@gmail.com"
 SUMMER_START = "2027-03-28"
 SUMMER_END = "2027-10-30"
 
-ROUTES_ENDPOINTS = [
-    "https://json.volotea.com/dist/routes/routes.json",
-    "https://www.volotea.com/api/v1/routes",
-]
+# Basi e scali principali Volotea (Italia, Francia, Spagna, Grecia, Europa)
+VOLOTEA_CANDIDATES = sorted({
+    # Italia
+    "VRN", "VCE", "OLB", "CAG", "AHO", "CTA", "PMO", "GOA", "TRN",
+    "FLR", "BLQ", "BRI", "BDS", "NAP", "FCO", "BGY", "MXP", "LIN",
+    "AOI", "PSR", "SUF", "TPS", "CIY", "LMP", "PNL",
+    # Francia
+    "NTE", "BOD", "TLS", "MRS", "LYS", "SXB", "LIL", "NCE", "LDE",
+    "BES", "BIA", "AJA", "FSC", "CLY", "MPL", "PUF", "RNS", "EAP",
+    # Spagna & Portogallo
+    "BIO", "OVD", "BCN", "MAD", "AGP", "SVQ", "VLC", "ALC", "IBZ",
+    "PMI", "MAH", "TFS", "LPA", "ACE", "FUE", "SCQ", "ZAZ", "OPO",
+    "LIS", "FAO",
+    # Grecia & Europa
+    "ATH", "JMK", "JTR", "CFU", "HER", "RHO", "ZTH", "CHQ", "KGS",
+    "SKG", "PRG", "VIE", "STR", "HAM", "BER", "MUC", "BRU", "LUX",
+    "LGW", "STN", "DBV", "SPU", "SJJ", "MLA",
+})
 
 HEADERS = {
     "accept": "application/json, text/plain, */*",
@@ -79,78 +94,8 @@ def safe_ws_update(ws, mat, col_end_letter):
     return False
 
 
-def fetch_volotea_qsr_routes(sess):
-    """Scarica l'anagrafica rotte Volotea e isola tutte le coppie da/per QSR."""
-    log("=== 1. SCARICAMENTO ROTTE VOLOTEA (QSR) ===")
-    data = None
-    used_url = None
-
-    for url in ROUTES_ENDPOINTS:
-        try:
-            r = sess.get(url, timeout=20)
-            log(f"   GET {url} -> HTTP {r.status_code}")
-            if r.status_code == 200:
-                data = r.json()
-                used_url = url
-                break
-        except Exception as e:
-            log(f"   [WARN] Errore su {url}: {e}")
-
-    if data is None:
-        raise RuntimeError(
-            "Impossibile leggere le rotte Volotea (possibile blocco WAF o cambio endpoint)."
-        )
-
-    qsr_routes = set()
-
-    if isinstance(data, dict):
-        if "QSR" in data and isinstance(data["QSR"], list):
-            for dest in data["QSR"]:
-                code = (
-                    dest.get("code") or dest.get("iata") or dest.get("destination")
-                    if isinstance(dest, dict)
-                    else str(dest)
-                )
-                if code and len(code) == 3:
-                    qsr_routes.add(("QSR", code.upper()))
-        for orig, dests in data.items():
-            if not isinstance(orig, str) or len(orig) != 3 or not isinstance(dests, list):
-                continue
-            for dest in dests:
-                code = (
-                    dest.get("code") or dest.get("iata") or dest.get("destination")
-                    if isinstance(dest, dict)
-                    else str(dest)
-                )
-                if code and code.upper() == "QSR":
-                    qsr_routes.add((orig.upper(), "QSR"))
-    elif isinstance(data, list):
-        for item in data:
-            if not isinstance(item, dict):
-                continue
-            o = str(
-                item.get("origin")
-                or item.get("departureStation")
-                or item.get("from")
-                or ""
-            ).upper()
-            d = str(
-                item.get("destination")
-                or item.get("arrivalStation")
-                or item.get("to")
-                or ""
-            ).upper()
-            if len(o) == 3 and len(d) == 3 and "QSR" in (o, d):
-                qsr_routes.add((o, d))
-
-    sorted_routes = sorted(qsr_routes)
-    log(f"   Fonte usata: {used_url}")
-    log(f"   Rotte QSR trovate ({len(sorted_routes)}): {[f'{o}-{d}' for o, d in sorted_routes]}")
-    return sorted_routes
-
-
 def extract_dates_from_payload(payload):
-    """Estrae tutte le date YYYY-MM-DD presenti in una risposta calendario Volotea."""
+    """Estrae tutte le date YYYY-MM-DD dal file _schedule.json di Volotea."""
     dates = set()
 
     def walk(node):
@@ -168,47 +113,70 @@ def extract_dates_from_payload(payload):
                 walk(item)
 
     walk(payload)
-    return sorted(d for d in dates if SUMMER_START <= d <= SUMMER_END)
+    all_dates = sorted(dates)
+    s27_dates = [d for d in all_dates if SUMMER_START <= d <= SUMMER_END]
+    return all_dates, s27_dates
 
 
-def fetch_summer27_schedule(sess, qsr_routes):
-    """Controlla le date operative Summer 2027 per ogni rotta QSR trovata."""
-    log(f"\n=== 2. CONTROLLO CALENDARIO SUMMER 2027 ({SUMMER_START} -> {SUMMER_END}) ===")
-    schedule_summary = {}
+def sanity_check_cdn(sess):
+    """Verifica su GOA-NAP che la CDN Volotea risponda regolarmente."""
+    url = "https://json.volotea.com/dist/schedule/GOA-NAP_schedule.json?v=1"
+    r = sess.get(url, timeout=15)
+    if r.status_code != 200:
+        raise RuntimeError(f"Sanity check fallito su GOA-NAP: HTTP {r.status_code}")
+    all_d, s27_d = extract_dates_from_payload(r.json())
+    log(
+        f"[OK] Sanity check CDN Volotea (GOA-NAP): HTTP 200 | "
+        f"{len(all_d)} date totali ({len(s27_d)} in Summer 2027)"
+    )
 
-    for o, d in qsr_routes:
-        rt = f"{o}-{d}"
-        candidate_urls = [
-            f"https://json.volotea.com/dist/flight-dates/{o}-{d}.json",
-            f"https://api.volotea.com/api/v1/flights/dates?origin={o}&destination={d}&from={SUMMER_START}&to={SUMMER_END}",
-        ]
-        found_dates = []
-        status_note = "NON_DISPONIBILE"
 
-        for url in candidate_urls:
-            try:
-                r = sess.get(url, timeout=15)
-                if r.status_code == 200:
-                    found_dates = extract_dates_from_payload(r.json())
-                    status_note = "OK"
-                    break
+def scan_qsr_cdn_schedules():
+    """Sonda in parallelo tutti i file {O}-{D}_schedule.json per QSR (andata e ritorno)."""
+    pairs = []
+    for dest in VOLOTEA_CANDIDATES:
+        pairs.append(("QSR", dest))
+        pairs.append((dest, "QSR"))
+
+    log(
+        f"\n=== RADAR CDN VOLOTEA SU QSR "
+        f"({len(VOLOTEA_CANDIDATES)} scali -> {len(pairs)} tratte A/R) ==="
+    )
+
+    def probe_pair(o, d):
+        url = f"https://json.volotea.com/dist/schedule/{o}-{d}_schedule.json?v=1"
+        try:
+            sess = make_session()
+            r = sess.get(url, timeout=12)
+            if r.status_code == 200:
+                all_d, s27_d = extract_dates_from_payload(r.json())
+                return (f"{o}-{d}", all_d, s27_d)
+        except Exception:
+            pass
+        return None
+
+    found = {}
+    with ThreadPoolExecutor(max_workers=15) as ex:
+        futs = [ex.submit(probe_pair, o, d) for (o, d) in pairs]
+        for fut in as_completed(futs):
+            res = fut.result()
+            if res:
+                rt, all_d, s27_d = res
+                if s27_d:
+                    summary = (
+                        f"APERTO S27 ({len(s27_d)} gg: {s27_d[0]} -> {s27_d[-1]} | "
+                        f"tot {len(all_d)} gg)"
+                    )
+                elif all_d:
+                    summary = f"FILE PRESENTE ({len(all_d)} gg: {all_d[0]} -> {all_d[-1]}, 0 in S27)"
                 else:
-                    status_note = f"HTTP_{r.status_code}"
-            except Exception as e:
-                status_note = f"ERR_{type(e).__name__}"
+                    summary = "FILE PRESENTE (0 date)"
+                found[rt] = summary
+                log(f"   [!!! V7 QSR TROVATO !!!] {rt}: {summary}")
 
-        if found_dates:
-            val = f"APERTO ({len(found_dates)} gg: {found_dates[0]} -> {found_dates[-1]})"
-        elif status_note == "OK":
-            val = "CHIUSO (0 voli Summer 2027)"
-        else:
-            val = f"DA_VERIFICARE ({status_note})"
-
-        schedule_summary[rt] = val
-        log(f"   [V7] {rt}: {val}")
-        time.sleep(0.5)
-
-    return schedule_summary
+    if not found:
+        log("   Nessun file _schedule.json attivo rilevato per QSR.")
+    return found
 
 
 def send_gmail_alert(ts_str, changes):
@@ -245,16 +213,17 @@ def send_gmail_alert(ts_str, changes):
         log(f"[WARN] Errore invio mail Gmail: {e}")
 
 
-def update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, schedule_summary):
+def update_sheets_and_diff(spreadsheet, ts_str, found_qsr):
     if spreadsheet is None:
         log("[INFO] GOOGLE_CREDENTIALS_JSON non impostato.")
         return []
 
     current_kv = {}
-    for o, d in qsr_routes:
-        rt = f"{o}-{d}"
-        current_kv[f"V7_ROUTE|{rt}"] = "PRESENTE"
-        current_kv[f"V7_S27|{rt}"] = schedule_summary.get(rt, "N/D")
+    if found_qsr:
+        for rt, val in sorted(found_qsr.items()):
+            current_kv[f"V7_QSR|{rt}"] = val
+    else:
+        current_kv["V7_QSR|STATO_GENERALE"] = "NESSUNA_ROTTA_QSR_SU_CDN"
 
     try:
         ws_snap = spreadsheet.worksheet(SNAPSHOT_TAB)
@@ -293,13 +262,15 @@ def update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, schedule_summary):
         return r[:5]
 
     mat = [
-        pad5([f"MONITORAGGIO VOLOTEA QSR - SUMMER 2027 (Ultimo check: {ts_str})"]),
-        pad5(["1. ROTTE QSR & STATO SUMMER 2027"]),
-        pad5(["Rotta", "Stato_Summer_2027"]),
+        pad5([f"MONITORAGGIO VOLOTEA QSR - RADAR CDN (Ultimo check: {ts_str})"]),
+        pad5(["1. ROTTE QSR RILEVATE SU CDN VOLOTEA"]),
+        pad5(["Rotta", "Stato_Operativo"]),
     ]
-    for o, d in qsr_routes:
-        rt = f"{o}-{d}"
-        mat.append(pad5([rt, schedule_summary.get(rt, "N/D")]))
+    if found_qsr:
+        for rt, val in sorted(found_qsr.items()):
+            mat.append(pad5([rt, val]))
+    else:
+        mat.append(pad5(["Nessuna rotta QSR caricata sulla CDN", f"Scali sondati: {len(VOLOTEA_CANDIDATES)} A/R"]))
 
     mat.extend([
         pad5([]),
@@ -323,9 +294,9 @@ def main():
     sess = make_session()
     spreadsheet = get_spreadsheet()
 
-    qsr_routes = fetch_volotea_qsr_routes(sess)
-    schedule_summary = fetch_summer27_schedule(sess, qsr_routes)
-    update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, schedule_summary)
+    sanity_check_cdn(sess)
+    found_qsr = scan_qsr_cdn_schedules()
+    update_sheets_and_diff(spreadsheet, ts_str, found_qsr)
 
 
 if __name__ == "__main__":
