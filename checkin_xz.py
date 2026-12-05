@@ -99,7 +99,6 @@ def get_dotrez_token():
 
 
 def fetch_checkin_qsr_status(sess):
-    """Interroga gli endpoint di check-in DotRez e verifica lo stato di QSR."""
     log("\n=== 2. CONTROLLO STATO CHECK-IN SU SALERNO (QSR) ===")
     qsr_entries = []
     active_endpoint = None
@@ -241,4 +240,30 @@ def update_sheets_and_diff(spreadsheet, ts_str, qsr_status, qsr_entries):
         pad5(["Timestamp", "Tipo", "Target", "Prima", "Dopo"]),
     ]
     if changes:
-        for ch in changes
+        for ch in changes:
+            mat.append(pad5(ch))
+    else:
+        mat.append(pad5([ts_str, "CHECK", "Nessuna variazione", "-", "-"]))
+
+    if safe_ws_update(ws_live, mat, "E"):
+        log(f"[OK] Aggiornato '{LIVE_TAB}' ({len(changes)} variazioni).")
+    return changes
+
+
+def main():
+    ts_str = datetime.now(ROME_TZ).strftime("%Y-%m-%d %H:%M")
+    log(f"[START] Monitoraggio Check-in Aeroitalia QSR ({ts_str})\n")
+    spreadsheet = get_spreadsheet()
+
+    token = get_dotrez_token()
+    sess = make_session(token)
+    qsr_status, qsr_entries = fetch_checkin_qsr_status(sess)
+    update_sheets_and_diff(spreadsheet, ts_str, qsr_status, qsr_entries)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        traceback.print_exc(file=sys.stdout)
+        sys.exit(1)
