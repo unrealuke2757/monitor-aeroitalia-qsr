@@ -54,13 +54,6 @@ def log(msg):
     print(msg, flush=True)
 
 
-def get_proxies():
-    proxy_url = os.environ.get("XZ_PROXY_URL", "").strip()
-    if not proxy_url:
-        return None
-    return {"http": proxy_url, "https": proxy_url}
-
-
 def make_session(token=None):
     sess = cffi_requests.Session(impersonate="chrome131")
     sess.headers.update(BASE_HEADERS)
@@ -102,21 +95,22 @@ def safe_ws_update(ws, mat, col_end_letter):
     return False
 
 
+def is_cloudflare_403(resp):
+    return resp.status_code == 403 and "Just a moment" in (resp.text or "")
+
+
 def get_dotrez_token():
     log("=== 1. AUTENTICAZIONE ANONIMA DOTREZ (AEROITALIA) ===")
     sess = make_session()
-    proxies = get_proxies()
-    if proxies:
-        log("   [INFO] Uso proxy configurato tramite XZ_PROXY_URL.")
-    r = sess.post(TOKEN_URL, json={}, timeout=20, verify=False, proxies=proxies)
+    r = sess.post(TOKEN_URL, json={}, timeout=20, verify=False)
     log(f"   POST {TOKEN_URL} -> HTTP {r.status_code} (verify=False)")
 
-    if r.status_code == 403 and "Just a moment" in r.text:
-        log("   [BLOCCO CF 403] Cloudflare ha bloccato l'IP del runner con challenge JS.")
+    if is_cloudflare_403(r):
+        log("   [INFO] Cloudflare 403 ('Just a moment...') sull'IP corrente: uscita pulita.")
         return None
 
     if r.status_code not in (200, 201):
-        raise RuntimeError(f"Impossibile ottenere token DotRez: HTTP {r.status_code} - {r.text[:200]}")
+        raise RuntimeError(f"Errore token DotRez: HTTP {r.status_code} - {r.text[:200]}")
 
     body = r.json()
     token = (body.get("data") or {}).get("token") or body.get("token")
@@ -128,8 +122,7 @@ def get_dotrez_token():
 
 def fetch_stations_and_markets(sess):
     log("\n=== 2. SCANSIONE ANAGRAFICA STAZIONI & MERCATI ===")
-    proxies = get_proxies()
-    r_stn = sess.get(STATIONS_URL, timeout=20, verify=False, proxies=proxies)
+    r_stn = sess.get(STATIONS_URL, timeout=20, verify=False)
     log(f"   GET {STATIONS_URL} -> HTTP {r_stn.status_code}")
     stations_raw = (r_stn.json().get("data") or {}).get("values") if r_stn.status_code == 200 else []
     if not isinstance(stations_raw, list):
@@ -143,7 +136,7 @@ def fetch_stations_and_markets(sess):
         if len(code) == 3:
             all_stations[code] = st
 
-    r_mkt = sess.get(MARKETS_URL, timeout=20, verify=False, proxies=proxies)
+    r_mkt = sess.get(MARKETS_URL, timeout=20, verify=False)
     log(f"   GET {MARKETS_URL} -> HTTP {r_mkt.status_code}")
     markets_raw = (r_mkt.json().get("data") or {}).get("values") if r_mkt.status_code == 200 else []
     if not isinstance(markets_raw, list):
@@ -194,7 +187,6 @@ def scan_qsr_summer27_lid0(token, qsr_markets):
         return {}, []
 
     all_days = list(iter_dates(SUMMER_START, SUMMER_END))
-    proxies = get_proxies()
     summary = {}
     tracce_rows = []
 
@@ -212,7 +204,7 @@ def scan_qsr_summer27_lid0(token, qsr_markets):
         }
         try:
             sess = make_session(token)
-            r = sess.post(AVAIL_URL, json=payload, timeout=15, verify=False, proxies=proxies)
+            r = sess.post(AVAIL_URL, json=payload, timeout=15, verify=False)
             if r.status_code != 200:
                 return None
             data = r.json().get("data") or {}
@@ -313,7 +305,7 @@ def send_gmail_alert(ts_str, changes):
 
     app_password = os.environ.get("GMAIL_APP_PASSWORD", "").strip()
     if not app_password:
-        log("[WARN] GMAIL_APP_PASSWORD non impostata nei Secrets di GitHub.")
+        log("[WARN] GMAIL_APP_PASSWORD non impostata.")
         return
 
     has_activation = any(
@@ -346,7 +338,7 @@ def send_gmail_alert(ts_str, changes):
         log(f"[WARN] Errore invio mail Gmail: {e}")
 
 
-def record_blocked_status(spreadsheet, ts_str):
+def record_cf_skip(spreadsheet, ts_str):
     if spreadsheet is None:
         return
     try:
@@ -357,10 +349,9 @@ def record_blocked_status(spreadsheet, ts_str):
     if not existing:
         ws_chg.append_row(["Timestamp", "Tipo", "Target", "Prima", "Dopo"])
     ws_chg.append_row(
-        [ts_str, "STATUS_XZ", "DOTREZ_TOKEN", "OK", "BLOCKED_CF_403"],
+        [ts_str, "CF_403_SKIP", "DOTREZ_TOKEN", "-", "SKIP_CLEAN"],
         value_input_option="USER_ENTERED",
     )
-    log(f"[OK] Registrato stato BLOCKED_CF_403 su '{CHANGELOG_TAB}'.")
 
 
 def update_sheets_and_diff(spreadsheet, ts_str, radar_status, qsr_summary, tracce_rows):
@@ -437,7 +428,7 @@ def main():
 
     token = get_dotrez_token()
     if not token:
-        record_blocked_status(spreadsheet, ts_str)
+        record_cf_skip(spreadsheet, ts_str)
         return
 
     sess = make_session(token)
