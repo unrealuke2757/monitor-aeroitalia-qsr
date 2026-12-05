@@ -18,6 +18,7 @@ ROME_TZ = ZoneInfo("Europe/Rome")
 SHEET_NAME = "Monitoraggio_Aeroitalia_QSR"
 LIVE_TAB = "Checkin_XZ_Live_QSR"
 SNAPSHOT_TAB = "Checkin_XZ_Snapshot_QSR"
+CHANGELOG_TAB = "Changelog_Live_XZ"
 ALERT_EMAIL = "unrealuke2757@gmail.com"
 
 DOTREZ_BASE = "https://booking.aeroitalia.com/api/nsk"
@@ -43,7 +44,7 @@ def log(msg):
 
 
 def make_session(token=None):
-    sess = cffi_requests.Session(impersonate="chrome124")
+    sess = cffi_requests.Session(impersonate="chrome131")
     sess.headers.update(BASE_HEADERS)
     if token:
         sess.headers["authorization"] = f"Bearer {token}"
@@ -83,13 +84,23 @@ def safe_ws_update(ws, mat, col_end_letter):
     return False
 
 
+def is_cloudflare_403(resp):
+    return resp.status_code == 403 and "Just a moment" in (resp.text or "")
+
+
 def get_dotrez_token():
     log("=== 1. AUTENTICAZIONE ANONIMA DOTREZ (CHECK-IN XZ) ===")
     sess = make_session()
     r = sess.post(TOKEN_URL, json={}, timeout=20, verify=False)
     log(f"   POST {TOKEN_URL} -> HTTP {r.status_code} (verify=False)")
+
+    if is_cloudflare_403(r):
+        log("   [INFO] Cloudflare 403 ('Just a moment...') sull'IP corrente: uscita pulita.")
+        return None
+
     if r.status_code not in (200, 201):
         raise RuntimeError(f"Errore token DotRez: HTTP {r.status_code} - {r.text[:200]}")
+
     body = r.json()
     token = (body.get("data") or {}).get("token") or body.get("token")
     if not token:
@@ -153,7 +164,7 @@ def send_gmail_alert(ts_str, changes):
 
     app_password = os.environ.get("GMAIL_APP_PASSWORD", "").strip()
     if not app_password:
-        log("[WARN] GMAIL_APP_PASSWORD non impostata nei Secrets di GitHub.")
+        log("[WARN] GMAIL_APP_PASSWORD non impostata.")
         return
 
     subject = f"[ALERT CHECK-IN XZ QSR] {len(changes)} variazioni rilevate - {ts_str}"
@@ -178,6 +189,22 @@ def send_gmail_alert(ts_str, changes):
         log(f"[OK] Mail inviata a {ALERT_EMAIL}.")
     except Exception as e:
         log(f"[WARN] Errore invio mail Gmail: {e}")
+
+
+def record_cf_skip(spreadsheet, ts_str):
+    if spreadsheet is None:
+        return
+    try:
+        ws_chg = spreadsheet.worksheet(CHANGELOG_TAB)
+    except gspread.WorksheetNotFound:
+        ws_chg = spreadsheet.add_worksheet(title=CHANGELOG_TAB, rows=1000, cols=5)
+    existing = ws_chg.get_all_values()
+    if not existing:
+        ws_chg.append_row(["Timestamp", "Tipo", "Target", "Prima", "Dopo"])
+    ws_chg.append_row(
+        [ts_str, "CF_403_SKIP", "XZ_CHECKIN", "-", "SKIP_CLEAN"],
+        value_input_option="USER_ENTERED",
+    )
 
 
 def update_sheets_and_diff(spreadsheet, ts_str, qsr_status, qsr_entries):
@@ -256,6 +283,10 @@ def main():
     spreadsheet = get_spreadsheet()
 
     token = get_dotrez_token()
+    if not token:
+        record_cf_skip(spreadsheet, ts_str)
+        return
+
     sess = make_session(token)
     qsr_status, qsr_entries = fetch_checkin_qsr_status(sess)
     update_sheets_and_diff(spreadsheet, ts_str, qsr_status, qsr_entries)
