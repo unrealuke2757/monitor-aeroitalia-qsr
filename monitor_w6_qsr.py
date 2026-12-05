@@ -113,16 +113,23 @@ def fetch_wizz_qsr_routes(sess, api_base):
     qsr_routes = set()
     qsr_present = False
 
+    # Wizz ha anche codici "finti" che raggruppano più aeroporti (es. WSW = "Warsaw Any" = tutti gli aeroporti di Varsavia):
+    # non sono rotte vere e duplicherebbero quelle reali, quindi si scartano
+    fake = {str(c.get("iata") or "").upper() for c in cities or [] if isinstance(c, dict) and c.get("isFakeStation")}
     for city in cities or []:
         if not isinstance(city, dict):
             continue
         orig = str(city.get("iata") or "").upper()
+        if orig in fake:
+            continue
         if orig == "QSR":
             qsr_present = True
         for conn in city.get("connections") or []:
             if not isinstance(conn, dict):
                 continue
             dest = str(conn.get("iata") or "").upper()
+            if dest in fake:
+                continue
             if len(orig) == 3 and len(dest) == 3 and "QSR" in (orig, dest):
                 qsr_routes.add((orig, dest))
 
