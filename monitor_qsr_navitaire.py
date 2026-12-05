@@ -264,16 +264,24 @@ def get_checked_in_from_seatmap(journey_key, fare_key):
         if not sm_json:
             return None
 
-        not_open_seats = 0
+        # Stati dei posti in Navitaire (numero o nome, a seconda della versione):
+        #   5 Open = libero · 7 CheckedIn = passeggero con check-in fatto
+        #   1 Reserved, 11 ReservedForPnr, 3 HeldForAnotherSession = posto assegnato a una prenotazione
+        #   2 Blocked, 8 FleetBlocked, 12 SoftBlocked, 9 Restricted, 10 Broken, 13 Unavailable, 6 Missing = NON sono passeggeri
+        # Prima si contava "tutto ciò che non è libero": così entravano anche i posti bloccati dalla
+        # compagnia (file intere chiuse) e il check-in risultava più alto dei venduti.
+        names = {"0": "UNKNOWN", "1": "RESERVED", "2": "BLOCKED", "3": "HELDFORANOTHERSESSION", "4": "HELDFORTHISSESSION",
+                 "5": "OPEN", "6": "MISSING", "7": "CHECKEDIN", "8": "FLEETBLOCKED", "9": "RESTRICTED", "10": "BROKEN",
+                 "11": "RESERVEDFORPNR", "12": "SOFTBLOCKED", "13": "UNAVAILABLE"}
+        counts = {}
 
         def walk(node):
-            nonlocal not_open_seats
             if isinstance(node, dict):
                 unit_type = str(node.get("type", "")).upper()
                 if "availability" in node and unit_type in ("1", "SEAT"):
-                    val = str(node["availability"]).upper()
-                    if val not in ("5", "OPEN", "AVAILABLE"):
-                        not_open_seats += 1
+                    val = str(node["availability"]).upper().replace(" ", "")
+                    val = names.get(val, val)
+                    counts[val] = counts.get(val, 0) + 1
                     return
                 for v in node.values():
                     walk(v)
@@ -282,7 +290,10 @@ def get_checked_in_from_seatmap(journey_key, fare_key):
                     walk(item)
 
         walk(sm_json)
-        return not_open_seats
+        log(f"   [SEATMAP] stati dei posti: {dict(sorted(counts.items()))}")
+        if not counts:
+            return None
+        return counts.get("CHECKEDIN", 0)
     except Exception as e:
         log(f"[WARN] Errore seatmap: {e}")
         return None
@@ -431,17 +442,19 @@ def write_winter_tab(spreadsheet, ws, db):
             f["last_update"],
         ])
 
-    ws.clear()
     if ws.col_count < 16:
         ws.add_cols(16 - ws.col_count)
     if len(matrix) > ws.row_count:
         ws.add_rows(len(matrix) - ws.row_count + 100)
-
+    # prima si scrivono i dati nuovi, poi si svuotano solo le righe in più:
+    # con ws.clear() il foglio restava vuoto per qualche secondo e chi lo leggeva in quel momento non trovava voli
     ws.update(
         values=matrix,
         range_name=f"A1:P{len(matrix)}",
         value_input_option="USER_ENTERED",
     )
+    if ws.row_count > len(matrix):
+        ws.batch_clear([f"A{len(matrix) + 1}:P{ws.row_count}"])
     ws.format(
         "A1:P1",
         {
@@ -596,7 +609,7 @@ def main():
     log(f"Avvio rilevazione ({run_label}): {len(tasks)} chiamate...")
 
     fetched = []
-    with ThreadPoolExecutor(max_workers=10) as ex:
+    with ThreadPoolExecutor(max_workers=4) as ex:
         futures = {
             ex.submit(search_availability, token, o, d, dt): (f"{o}-{d}", dt)
             for (o, d, dt) in tasks
@@ -635,7 +648,9 @@ def main():
             chk = get_checked_in_from_seatmap(
                 fl["journey_key"], fl["fare_key"]
             )
-            if chk is not None:
+            if chk is not None and chk > fl["sold"]:
+                log(f"[ATTENZIONE] {fl['route']} {fl['fdate']}: check-in {chk} > venduti {fl['sold']}, dato non scritto")
+            elif chk is not None:
                 checked_in = chk
                 log(
                     f"[CHECK-IN] {fl['route']} {fl['fdate']} "
