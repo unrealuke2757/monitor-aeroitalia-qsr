@@ -173,6 +173,49 @@ def fetch_daily(qsr_routes):
     return out
 
 
+SCHED_URL = "https://www.easyjet.com/homepage/api/availability"
+# gruppi città di easyJet: con "tutti gli aeroporti" il calendario della home mostra anche i giorni
+# già programmati ma non ancora in vendita (date senza prezzo), es. il sabato su Parigi
+SCHED_GROUPS = {"*PA": "PARIS", "*MI": "MILAN", "*LO": "LONDON"}
+
+
+def fetch_schedule(start="2026-12-01", end="2027-12-31"):
+    """Programma per gruppo città (lo stesso dato del calendario della home easyJet).
+    Ritorna {"QSR-*PA (programma)": "...", ...}: per ogni giorno della settimana prima e ultima data
+    e quanti voli, separando andata (da QSR) e ritorno (verso QSR)."""
+    import requests
+    log("\n=== 2c. PROGRAMMA VOLI ANCHE NON IN VENDITA (calendario home, tutti gli aeroporti) ===")
+    out = {}
+    for grp, market in SCHED_GROUPS.items():
+        try:
+            r = requests.get(SCHED_URL, params={
+                "origin": "QSR", "destination": grp, "currency": "EUR", "isReturn": "true",
+                "destinationMarketGroup": market, "startDate": start, "endDate": end, "isWorldwide": "false",
+            }, headers={"accept": "application/json", "user-agent": "InfoVoli-FlySalerno/1.0 (monitoraggio operativo QSR)"},
+                timeout=20)
+            if r.status_code != 200:
+                log(f"   [{grp}] HTTP {r.status_code}: saltato")
+                continue
+            j = r.json()
+        except Exception as e:
+            log(f"   [{grp}] errore {type(e).__name__}: saltato")
+            continue
+        for lab, key in (("QSR-" + grp, "departureFlights"), (grp + "-QSR", "returnFlights")):
+            days = sorted({str(x.get("date"))[:10] for x in j.get(key) or [] if isinstance(x, dict) and x.get("date")})
+            if not days:
+                val = "NESSUN VOLO PROGRAMMATO"
+            else:
+                byw = {}
+                for d in days:
+                    byw.setdefault(datetime.strptime(d, "%Y-%m-%d").weekday(), []).append(d)
+                val = " · ".join(f"{GIORNI[w]} {v[0][8:]}/{v[0][5:7]}-{v[-1][8:]}/{v[-1][5:7]} ({len(v)})"
+                                 for w, v in sorted(byw.items()))
+            out[f"{lab} (programma)"] = val
+            log(f"   [PROGRAMMA] {lab}: {val}")
+        time.sleep(1)
+    return out
+
+
 def fetch_funnel_airports(sess):
     """Interroga /funnel/api/query/search/airports con gli header richiesti ed estrae il nodo QSR e i gruppi *LO/*PA/*MI."""
     log("\n=== 3. SCAVO ANAGRAFICA & BOZZE (funnel/api/query/search/airports) ===")
@@ -403,6 +446,7 @@ def main():
     warmup_session(sess)
     qsr_routes = fetch_easyjet_routes(sess)
     daily = fetch_daily(qsr_routes)
+    daily.update(fetch_schedule())
     _, funnel_links = fetch_funnel_airports(sess)
     update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, funnel_links, daily)
 
