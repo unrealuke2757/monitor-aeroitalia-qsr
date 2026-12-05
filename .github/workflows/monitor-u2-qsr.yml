@@ -20,7 +20,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install curl_cffi gspread google-auth
+        run: pip install curl_cffi requests gspread google-auth
 
       - name: Run monitor_u2_qsr.py
         env:
