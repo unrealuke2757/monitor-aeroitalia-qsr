@@ -1,0 +1,29 @@
+name: Monitoraggio Wizz Air QSR (Summer 2027)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "30 */3 * * *"
+
+jobs:
+  monitor-wizzair-qsr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install curl_cffi gspread google-auth
+
+      - name: Run monitor_w6_qsr.py
+        env:
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+        run: python -u monitor_w6_qsr.py
