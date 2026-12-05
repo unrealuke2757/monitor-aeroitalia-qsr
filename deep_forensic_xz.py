@@ -99,8 +99,8 @@ def safe_ws_update(ws, mat, col_end_letter):
 def get_dotrez_token():
     log("=== 1. AUTENTICAZIONE ANONIMA DOTREZ (AEROITALIA) ===")
     sess = make_session()
-    r = sess.post(TOKEN_URL, json={}, timeout=20)
-    log(f"   POST {TOKEN_URL} -> HTTP {r.status_code}")
+    r = sess.post(TOKEN_URL, json={}, timeout=20, verify=False)
+    log(f"   POST {TOKEN_URL} -> HTTP {r.status_code} (verify=False)")
     if r.status_code not in (200, 201):
         raise RuntimeError(f"Impossibile ottenere token DotRez: HTTP {r.status_code} - {r.text[:200]}")
     body = r.json()
@@ -113,7 +113,7 @@ def get_dotrez_token():
 
 def fetch_stations_and_markets(sess):
     log("\n=== 2. SCANSIONE ANAGRAFICA STAZIONI & MERCATI ===")
-    r_stn = sess.get(STATIONS_URL, timeout=20)
+    r_stn = sess.get(STATIONS_URL, timeout=20, verify=False)
     log(f"   GET {STATIONS_URL} -> HTTP {r_stn.status_code}")
     stations_raw = (r_stn.json().get("data") or {}).get("values") if r_stn.status_code == 200 else []
     if not isinstance(stations_raw, list):
@@ -127,7 +127,7 @@ def fetch_stations_and_markets(sess):
         if len(code) == 3:
             all_stations[code] = st
 
-    r_mkt = sess.get(MARKETS_URL, timeout=20)
+    r_mkt = sess.get(MARKETS_URL, timeout=20, verify=False)
     log(f"   GET {MARKETS_URL} -> HTTP {r_mkt.status_code}")
     markets_raw = (r_mkt.json().get("data") or {}).get("values") if r_mkt.status_code == 200 else []
     if not isinstance(markets_raw, list):
@@ -197,7 +197,7 @@ def scan_qsr_summer27_lid0(token, qsr_markets):
         }
         try:
             sess = make_session(token)
-            r = sess.post(AVAIL_URL, json=payload, timeout=15)
+            r = sess.post(AVAIL_URL, json=payload, timeout=15, verify=False)
             if r.status_code != 200:
                 return None
             data = r.json().get("data") or {}
