@@ -21,6 +21,10 @@ LIVE_TAB = "WizzAir_Live_QSR"
 SNAPSHOT_TAB = "WizzAir_Snapshot_QSR"
 ALERT_EMAIL = "unrealuke2757@gmail.com"
 
+PRICES_TAB = "WizzAir_Prezzi_QSR"
+PER_FLIGHT = []   # prezzo di ogni volo letto in questo giro (riempito da fetch_summer27_timetables)
+GIORNI = ["Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"]
+
 SUMMER_START = date(2027, 3, 28)
 SUMMER_END = date(2027, 10, 30)
 
@@ -177,6 +181,12 @@ def fetch_summer27_timetables(sess, api_base, qsr_routes):
                         price_obj = flt.get("price") or {}
                         amt = price_obj.get("amount")
                         cur = price_obj.get("currencyCode") or "EUR"
+                        if dep:
+                            PER_FLIGHT.append({
+                                "rt": rt, "date": dep,
+                                "time": ", ".join(str(x)[11:16] for x in flt.get("departureDates") or []),
+                                "amt": float(amt) if amt else None, "cur": cur,
+                            })
                         if amt is not None and amt > 0:
                             if min_price is None or amt < min_price[0]:
                                 min_price = (float(amt), cur, dep)
@@ -325,6 +335,58 @@ def update_sheets_and_diff(
     return changes
 
 
+def update_price_tab(spreadsheet, ts_str, flights):
+    """Registro prezzi volo per volo: Wizz non pubblica i passeggeri, ma vende a scaglioni di tariffa,
+    quindi un volo che sale di prezzo molto prima della partenza si sta riempiendo.
+    Il prezzo è la tariffa più bassa in vendita quel giorno (Wizz Classic, 1 adulto, solo andata).
+    Le righe dei voli non letti in questo giro restano com'erano."""
+    if spreadsheet is None or not flights:
+        return
+    try:
+        ws = spreadsheet.worksheet(PRICES_TAB)
+    except gspread.WorksheetNotFound:
+        ws = spreadsheet.add_worksheet(title=PRICES_TAB, rows=1000, cols=11)
+    header = ["Rotta", "Data", "Giorno", "Ora", "Valuta", "Prezzo_oggi", "Prezzo_iniziale",
+              "Diff_da_inizio_%", "Ultimo_cambio", "Storico (data: prezzo)", "Primo_rilevamento"]
+    old = {}
+    for r in ws.get_all_values()[1:]:
+        if len(r) >= 11 and r[0]:
+            old[(r[0], r[1])] = r
+    day = ts_str[:10]
+    fmt = lambda v: "" if v is None else f"{v:.2f}"
+    new = dict(old)
+    for f in flights:
+        k = (f["rt"], f["date"])
+        cur_p = f["amt"]
+        txt = fmt(cur_p) if cur_p else "ESAURITO/N.D."
+        prev = old.get(k)
+        if prev is None:
+            new[k] = [f["rt"], f["date"], GIORNI[datetime.strptime(f["date"], "%Y-%m-%d").weekday()], f["time"],
+                      f["cur"], txt, txt, "0", day, f"{day[8:10]}/{day[5:7]}: {txt}", day]
+            continue
+        row = list(prev)
+        row[3] = f["time"] or row[3]
+        if row[5] != txt:
+            row[5], row[8] = txt, day
+            hist = [h for h in row[9].split(" · ") if h] + [f"{day[8:10]}/{day[5:7]}: {txt}"]
+            row[9] = " · ".join(hist[-12:])
+        try:
+            row[7] = f"{(float(row[5]) / float(row[6]) - 1) * 100:.0f}"
+        except (ValueError, ZeroDivisionError):
+            row[7] = ""
+        new[k] = row
+    today = datetime.now(ROME_TZ).strftime("%Y-%m-%d")
+    rows = sorted((r for r in new.values() if r[1] >= today), key=lambda r: (r[0], r[1]))
+    mat = [header] + rows
+    if len(mat) > ws.row_count:
+        ws.add_rows(len(mat) - ws.row_count + 50)
+    ws.update(values=mat, range_name=f"A1:K{len(mat)}", value_input_option="RAW")
+    if ws.row_count > len(mat):
+        ws.batch_clear([f"A{len(mat) + 1}:K{ws.row_count}"])
+    moved = sum(1 for r in rows if r[8] == day and r[10] != day)
+    log(f"[OK] Aggiornato '{PRICES_TAB}': {len(rows)} voli, {moved} con prezzo cambiato oggi.")
+
+
 def main():
     ts_str = datetime.now(ROME_TZ).strftime("%Y-%m-%d %H:%M")
     log(f"[START] Monitoraggio Wizz Air QSR ({ts_str})\n")
@@ -339,6 +401,10 @@ def main():
     update_sheets_and_diff(
         spreadsheet, ts_str, qsr_present, qsr_routes, schedule_summary, min_price_summary
     )
+    try:
+        update_price_tab(spreadsheet, ts_str, PER_FLIGHT)
+    except Exception as e:
+        log(f"[WARN] Registro prezzi non aggiornato: {e}")
 
 
 if __name__ == "__main__":
