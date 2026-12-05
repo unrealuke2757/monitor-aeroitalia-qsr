@@ -4,6 +4,7 @@ import smtplib
 import sys
 import time
 import traceback
+import uuid
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -20,14 +21,13 @@ LIVE_TAB = "EasyJet_Live_QSR"
 SNAPSHOT_TAB = "EasyJet_Snapshot_QSR"
 ALERT_EMAIL = "unrealuke2757@gmail.com"
 
-SUMMER_START = "2027-03-28"
 SUMMER_END = "2027-12-31"
 
-# Include sia gli aeroporti specifici sia i codici area/città (LON, PAR, MIL)
+# Include aeroporti singoli e codici area/città easyJet (*LO, *PA, *MI)
 WATCH_TARGETS = [
-    "MXP", "LIN", "MIL",
-    "ORY", "CDG", "PAR",
-    "LGW", "LTN", "STN", "SEN", "LON",
+    "MXP", "LIN", "*MI",
+    "ORY", "CDG", "*PA",
+    "LGW", "LTN", "STN", "SEN", "*LO",
     "BSL", "GVA", "BER", "NCE", "LYS", "AMS", "BCN", "MAN", "BRS",
 ]
 
@@ -35,10 +35,11 @@ ROUTES_URL = "https://www.easyjet.com/api/routepricing/v3/routes"
 AIRPORTS_FUNNEL_URL = "https://www.easyjet.com/funnel/api/query/search/airports"
 
 HEADERS = {
-    "accept": "application/json, text/plain, */*",
+    "accept": "application/json",
     "accept-language": "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7",
+    "content-type": "application/json",
     "origin": "https://www.easyjet.com",
-    "referer": "https://www.easyjet.com/it",
+    "referer": "https://www.easyjet.com/it/buy/flights?isOneWay=off",
 }
 
 
@@ -129,99 +130,86 @@ def fetch_easyjet_routes(sess):
     return qsr_routes
 
 
-def probe_funnel_airports(sess):
-    """Scava in /funnel/api/query/search/airports per trovare QSR, LON, PAR e connessioni in bozza."""
+def fetch_funnel_airports(sess):
+    """Interroga /funnel/api/query/search/airports con gli header richiesti ed estrae il nodo QSR e i gruppi *LO/*PA/*MI."""
     log("\n=== 3. SCAVO ANAGRAFICA & BOZZE (funnel/api/query/search/airports) ===")
-    found_hits = {}
+    funnel_headers = {
+        "x-language-code": "it",
+        "x-transaction-id": str(uuid.uuid4()),
+        "cache-control": "no-cache",
+        "pragma": "no-cache",
+    }
 
-    for method in ("GET", "POST"):
-        try:
-            if method == "GET":
-                r = sess.get(AIRPORTS_FUNNEL_URL, timeout=20)
-            else:
-                r = sess.post(AIRPORTS_FUNNEL_URL, json={}, timeout=20)
-            log(f"   {method} {AIRPORTS_FUNNEL_URL} -> HTTP {r.status_code}")
-            if r.status_code != 200:
-                continue
+    r = sess.get(AIRPORTS_FUNNEL_URL, headers=funnel_headers, timeout=20)
+    log(f"   GET {AIRPORTS_FUNNEL_URL} -> HTTP {r.status_code} ({len(r.content)} bytes)")
+    if r.status_code != 200:
+        log(f"   [WARN] Risposta non 200: {r.text[:250]}")
+        return {}, []
 
-            payload = r.json()
+    payload = r.json()
+    qsr_node = None
+    group_nodes = {}
+    qsr_linked_codes = set()
 
-            def walk(node):
-                if isinstance(node, dict):
-                    code = str(
-                        node.get("code")
-                        or node.get("iata")
-                        or node.get("iataCode")
-                        or node.get("airportCode")
-                        or ""
-                    ).upper()
-                    if code in ("QSR", "LON", "PAR", "MIL"):
-                        found_hits[code] = node
-                    for v in node.values():
-                        walk(v)
-                elif isinstance(node, list):
-                    for item in node:
-                        walk(item)
+    def walk(node):
+        nonlocal qsr_node
+        if isinstance(node, dict):
+            code = str(
+                node.get("code")
+                or node.get("iata")
+                or node.get("iataCode")
+                or node.get("airportCode")
+                or ""
+            ).upper()
+            if code == "QSR":
+                qsr_node = node
+            elif code in ("*LO", "*PA", "*MI", "LON", "PAR", "MIL"):
+                group_nodes[code] = node
 
-            walk(payload)
-            if found_hits:
-                for k, v in sorted(found_hits.items()):
-                    snippet = json.dumps(v, ensure_ascii=False)[:400]
-                    log(f"   [FUNNEL HIT] {k}: {snippet}")
-                break
-        except Exception as e:
-            log(f"   [WARN] Errore {method} funnel/airports: {e}")
+            # Cerca anche aeroporti che citano QSR nelle loro destinazioni
+            for k, v in node.items():
+                if isinstance(v, list) and "QSR" in [
+                    str(x).upper() for x in v if isinstance(x, str)
+                ]:
+                    if code:
+                        qsr_linked_codes.add(code)
+                walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
 
-    if not found_hits:
-        log("   Nessun nodo QSR/LON/PAR estratto direttamente da funnel/airports.")
-    return found_hits
+    walk(payload)
 
+    if qsr_node:
+        log(f"   [FUNNEL QSR] {json.dumps(qsr_node, ensure_ascii=False)[:1000]}")
+        # Estrae eventuali codici destinazione presenti dentro il nodo QSR
+        for v in qsr_node.values():
+            if isinstance(v, list):
+                for item in v:
+                    if isinstance(item, str) and 2 <= len(item) <= 4:
+                        qsr_linked_codes.add(item.upper())
+                    elif isinstance(item, dict):
+                        c = str(
+                            item.get("code")
+                            or item.get("iata")
+                            or item.get("iataCode")
+                            or ""
+                        ).upper()
+                        if c:
+                            qsr_linked_codes.add(c)
+    else:
+        log("   [FUNNEL] Nodo QSR non trovato con chiave standard; stampo chiavi root:")
+        if isinstance(payload, dict):
+            log(f"   Root keys: {list(payload.keys())[:20]}")
+        elif isinstance(payload, list) and payload:
+            log(f"   Primo elemento lista: {json.dumps(payload[0], ensure_ascii=False)[:300]}")
 
-def probe_monthly_fares_forced(sess):
-    """Sonda forzata su GetLowestMonthlyFares fino al 2027-12-31 anche per rotte NON ancora in routes."""
-    log(f"\n=== 4. SONDA FORZATA BOZZE/TARIFFE MENSILI (QSR -> WATCHLIST fino al {SUMMER_END}) ===")
-    monthly_hits = {}
+    for gk, gv in sorted(group_nodes.items()):
+        log(f"   [FUNNEL GROUP {gk}] {json.dumps(gv, ensure_ascii=False)[:350]}")
 
-    for dest in WATCH_TARGETS:
-        rt = f"QSR-{dest}"
-        url = (
-            "https://www.easyjet.com/api/routepricing/v3/searchfares/GetLowestMonthlyFares"
-            f"?originIata=QSR&destinationIata={dest}"
-            f"&startDate={SUMMER_START}&endDate={SUMMER_END}&currency=EUR"
-        )
-        try:
-            r = sess.get(url, timeout=15)
-            if r.status_code == 200:
-                body = r.json()
-                months = []
-                if isinstance(body, list):
-                    for item in body:
-                        if not isinstance(item, dict):
-                            continue
-                        yr = item.get("year") or item.get("Year")
-                        mo = item.get("month") or item.get("Month")
-                        pr = item.get("lowestFare") or item.get("LowestFare") or item.get("price")
-                        if yr and mo:
-                            months.append(f"{yr}-{int(mo):02d}({pr})")
-                elif isinstance(body, dict) and body:
-                    months.append(json.dumps(body, ensure_ascii=False)[:120])
-
-                if months:
-                    val = f"TROVATO ({len(months)} mesi: {', '.join(months[:6])})"
-                    monthly_hits[rt] = val
-                    log(f"   [!!! MONTHLY HIT !!!] {rt}: {val}")
-                else:
-                    monthly_hits[rt] = "VUOTO (HTTP 200, 0 mesi)"
-            else:
-                monthly_hits[rt] = f"HTTP_{r.status_code}"
-        except Exception as e:
-            monthly_hits[rt] = f"ERR_{type(e).__name__}"
-        time.sleep(0.35)
-
-    for rt, val in sorted(monthly_hits.items()):
-        if not val.startswith("TROVATO"):
-            log(f"   [PROBE] {rt}: {val}")
-    return monthly_hits
+    sorted_links = sorted(qsr_linked_codes - {"QSR"})
+    log(f"   [FUNNEL LINKS QSR] ({len(sorted_links)}): {sorted_links}")
+    return qsr_node or {}, sorted_links
 
 
 def send_gmail_alert(ts_str, changes):
@@ -258,7 +246,7 @@ def send_gmail_alert(ts_str, changes):
         log(f"[WARN] Errore invio mail Gmail: {e}")
 
 
-def update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, monthly_hits):
+def update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, funnel_links):
     if spreadsheet is None:
         log("[INFO] GOOGLE_CREDENTIALS_JSON non impostato.")
         return []
@@ -267,20 +255,22 @@ def update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, monthly_hits):
     for rt, rng in sorted(qsr_routes.items()):
         current_kv[f"U2_ROUTE|{rt}"] = rng
 
+    if funnel_links:
+        current_kv["U2_FUNNEL|QSR_LINKS"] = ", ".join(funnel_links)
+
     for dest in WATCH_TARGETS:
         out_ok = f"QSR-{dest}" in qsr_routes
         in_ok = f"{dest}-QSR" in qsr_routes
+        in_funnel = dest in funnel_links
         if out_ok and in_ok:
             st = f"ATTIVA ({qsr_routes[f'QSR-{dest}']})"
         elif out_ok or in_ok:
             st = "PARZIALE"
+        elif in_funnel:
+            st = "BOZZA_IN_FUNNEL"
         else:
             st = "NON_CARICATA"
         current_kv[f"U2_WATCH|QSR-{dest}"] = st
-
-    for rt, val in sorted(monthly_hits.items()):
-        if val.startswith("TROVATO"):
-            current_kv[f"U2_MONTHLY|{rt}"] = val
 
     try:
         ws_snap = spreadsheet.worksheet(SNAPSHOT_TAB)
@@ -328,18 +318,12 @@ def update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, monthly_hits):
 
     mat.extend([
         pad5([]),
-        pad5(["2. WATCHLIST SCALI & CODICI AREA (LON, PAR, MIL, LGW, BSL, GVA)"]),
-        pad5(["Target", "Stato_Routes_DB", "Sonda_Mensile_S27"]),
+        pad5(["2. WATCHLIST SCALI & CODICI AREA (*LO, *PA, *MI, LGW, BSL, GVA)"]),
+        pad5(["Target", "Stato"]),
     ])
     for dest in WATCH_TARGETS:
         rt = f"QSR-{dest}"
-        mat.append(
-            pad5([
-                rt,
-                current_kv.get(f"U2_WATCH|{rt}", "N/D"),
-                monthly_hits.get(rt, "-"),
-            ])
-        )
+        mat.append(pad5([rt, current_kv.get(f"U2_WATCH|{rt}", "N/D")]))
 
     mat.extend([
         pad5([]),
@@ -365,9 +349,8 @@ def main():
 
     warmup_session(sess)
     qsr_routes = fetch_easyjet_routes(sess)
-    probe_funnel_airports(sess)
-    monthly_hits = probe_monthly_fares_forced(sess)
-    update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, monthly_hits)
+    _, funnel_links = fetch_funnel_airports(sess)
+    update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, funnel_links)
 
 
 if __name__ == "__main__":
