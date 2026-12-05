@@ -23,10 +23,10 @@ ALERT_EMAIL = "unrealuke2757@gmail.com"
 SUMMER_START = "2027-03-28"
 SUMMER_END = "2027-12-31"
 
-ROUTES_ENDPOINTS = [
-    "https://www.easyjet.com/ejcms/cache15m/api/routes/get/",
-    "https://www.easyjet.com/api/routepricing/v3/routes",
-]
+# Scali chiave da tenere sempre sotto osservazione su QSR
+WATCH_DESTINATIONS = ["MXP", "ORY", "LGW", "BSL", "GVA", "LTN", "BER", "NCE", "LYS"]
+
+ROUTES_URL = "https://www.easyjet.com/api/routepricing/v3/routes"
 
 HEADERS = {
     "accept": "application/json, text/plain, */*",
@@ -80,7 +80,6 @@ def safe_ws_update(ws, mat, col_end_letter):
 
 
 def warmup_session(sess):
-    """Apre la homepage per raccogliere i cookie Akamai prima di chiamare le API."""
     log("=== 1. WARM-UP SESSIONE EASYJET ===")
     try:
         r = sess.get("https://www.easyjet.com/it", timeout=20)
@@ -90,28 +89,15 @@ def warmup_session(sess):
 
 
 def fetch_easyjet_qsr_routes(sess):
-    """Scarica l'elenco rotte easyJet e isola tutte le coppie da/per QSR."""
+    """Scarica /api/routepricing/v3/routes e isola tutte le coppie da/per QSR con i relativi metadati."""
     log("\n=== 2. SCARICAMENTO ROTTE EASYJET (QSR) ===")
-    data = None
-    used_url = None
+    r = sess.get(ROUTES_URL, timeout=20)
+    log(f"   GET {ROUTES_URL} -> HTTP {r.status_code}")
+    if r.status_code != 200:
+        raise RuntimeError(f"Errore {ROUTES_URL}: HTTP {r.status_code}")
 
-    for url in ROUTES_ENDPOINTS:
-        try:
-            r = sess.get(url, timeout=20)
-            log(f"   GET {url} -> HTTP {r.status_code}")
-            if r.status_code == 200:
-                data = r.json()
-                used_url = url
-                break
-        except Exception as e:
-            log(f"   [WARN] Errore su {url}: {e}")
-
-    if data is None:
-        raise RuntimeError(
-            "Impossibile leggere le rotte easyJet (possibile blocco Akamai 403 o cambio endpoint)."
-        )
-
-    qsr_routes = set()
+    data = r.json()
+    qsr_routes = {}
 
     def walk(node):
         if isinstance(node, dict):
@@ -130,7 +116,8 @@ def fetch_easyjet_qsr_routes(sess):
                 or ""
             ).upper()
             if len(o) == 3 and len(d) == 3 and "QSR" in (o, d):
-                qsr_routes.add((o, d))
+                rt = f"{o}-{d}"
+                qsr_routes[rt] = node
             for v in node.values():
                 walk(v)
         elif isinstance(node, list):
@@ -138,95 +125,26 @@ def fetch_easyjet_qsr_routes(sess):
                 walk(item)
 
     walk(data)
-    sorted_routes = sorted(qsr_routes)
-    log(f"   Fonte usata: {used_url}")
-    log(f"   Rotte QSR trovate ({len(sorted_routes)}): {[f'{o}-{d}' for o, d in sorted_routes]}")
-    return sorted_routes
 
+    log(f"   Rotte QSR attive in DB ({len(qsr_routes)}): {sorted(qsr_routes.keys())}")
+    for rt, meta in sorted(qsr_routes.items()):
+        log(f"   [META] {rt}: {json.dumps(meta, ensure_ascii=False)}")
 
-def extract_dates_and_min_price(payload):
-    """Estrae date Summer 2027 e prezzo minimo dai payload easyJet."""
-    dates = set()
-    min_price = None
-
-    def walk(node):
-        nonlocal min_price
-        if isinstance(node, str):
-            s = node[:10]
-            if len(s) == 10 and s[4] == "-" and s[7] == "-" and s[:4].isdigit():
-                if SUMMER_START <= s <= SUMMER_END:
-                    dates.add(s)
-        elif isinstance(node, dict):
-            dep = str(
-                node.get("FlightDate")
-                or node.get("flightDate")
-                or node.get("Date")
-                or node.get("date")
-                or ""
-            )[:10]
-            price = (
-                node.get("LowestFare")
-                or node.get("lowestFare")
-                or node.get("Price")
-                or node.get("price")
-            )
-            if dep and SUMMER_START <= dep <= SUMMER_END:
-                dates.add(dep)
-                if isinstance(price, (int, float)) and price > 0:
-                    if min_price is None or price < min_price[0]:
-                        min_price = (float(price), dep)
-            for v in node.values():
-                walk(v)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
-
-    walk(payload)
-    return sorted(dates), min_price
-
-
-def fetch_summer27_schedule(sess, qsr_routes):
-    """Interroga le date operative Summer 2027 per ogni rotta QSR trovata."""
-    log(f"\n=== 3. CONTROLLO CALENDARIO SUMMER 2027 ({SUMMER_START} -> {SUMMER_END}) ===")
-    schedule_summary = {}
-    min_price_summary = {}
-
-    for o, d in qsr_routes:
-        rt = f"{o}-{d}"
-        candidate_urls = [
-            f"https://www.easyjet.com/api/routepricing/v3/searchfares/GetLowestDailyFares?OriginIata={o}&DestinationIata={d}&StartDate={SUMMER_START}&EndDate={SUMMER_END}&Currency=EUR",
-            f"https://www.easyjet.com/ejcms/cache15m/api/routedates/get/?originIata={o}&destinationIata={d}",
-        ]
-        found_dates = []
-        min_price = None
-        status_note = "NON_DISPONIBILE"
-
-        for url in candidate_urls:
-            try:
-                r = sess.get(url, timeout=20)
-                if r.status_code == 200:
-                    found_dates, min_price = extract_dates_and_min_price(r.json())
-                    status_note = "OK"
-                    break
-                else:
-                    status_note = f"HTTP_{r.status_code}"
-            except Exception as e:
-                status_note = f"ERR_{type(e).__name__}"
-
-        if found_dates:
-            val = f"APERTO S27 ({len(found_dates)} gg: {found_dates[0]} -> {found_dates[-1]})"
-        elif status_note == "OK":
-            val = "CHIUSO (0 voli Summer 2027)"
+    log("\n=== 3. WATCHLIST SCALI QSR (LGW, BSL, GVA, ecc.) ===")
+    watch_status = {}
+    for dest in WATCH_DESTINATIONS:
+        out_ok = f"QSR-{dest}" in qsr_routes
+        in_ok = f"{dest}-QSR" in qsr_routes
+        if out_ok and in_ok:
+            st = "ATTIVA (A/R)"
+        elif out_ok or in_ok:
+            st = "PARZIALE (solo 1 direzione)"
         else:
-            val = f"DA_VERIFICARE ({status_note})"
+            st = "NON_CARICATA"
+        watch_status[dest] = st
+        log(f"   [WATCH] QSR<->{dest}: {st}")
 
-        p_str = f"{min_price[0]:.2f} EUR ({min_price[1]})" if min_price else "N/D"
-        schedule_summary[rt] = val
-        min_price_summary[rt] = p_str
-        log(f"   [U2] {rt}: {val} | Min: {p_str}")
-        time.sleep(0.8)
-
-    return schedule_summary, min_price_summary
+    return qsr_routes, watch_status
 
 
 def send_gmail_alert(ts_str, changes):
@@ -263,21 +181,16 @@ def send_gmail_alert(ts_str, changes):
         log(f"[WARN] Errore invio mail Gmail: {e}")
 
 
-def update_sheets_and_diff(
-    spreadsheet, ts_str, qsr_routes, schedule_summary, min_price_summary
-):
+def update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, watch_status):
     if spreadsheet is None:
         log("[INFO] GOOGLE_CREDENTIALS_JSON non impostato.")
         return []
 
     current_kv = {}
-    if qsr_routes:
-        for o, d in qsr_routes:
-            rt = f"{o}-{d}"
-            current_kv[f"U2_ROUTE|{rt}"] = "PRESENTE"
-            current_kv[f"U2_S27|{rt}"] = schedule_summary.get(rt, "N/D")
-    else:
-        current_kv["U2_ROUTE|STATO_GENERALE"] = "NESSUNA_ROTTA_QSR"
+    for rt in sorted(qsr_routes.keys()):
+        current_kv[f"U2_ROUTE|{rt}"] = "ATTIVA"
+    for dest, st in sorted(watch_status.items()):
+        current_kv[f"U2_WATCH|QSR-{dest}"] = st
 
     try:
         ws_snap = spreadsheet.worksheet(SNAPSHOT_TAB)
@@ -316,26 +229,24 @@ def update_sheets_and_diff(
         return r[:5]
 
     mat = [
-        pad5([f"MONITORAGGIO EASYJET QSR - SUMMER 2027 (Ultimo check: {ts_str})"]),
-        pad5(["1. ROTTE QSR, STATO SUMMER 2027 & PREZZO MINIMO"]),
-        pad5(["Rotta", "Stato_Summer_2027", "Prezzo_Minimo_S27"]),
+        pad5([f"MONITORAGGIO EASYJET QSR - FINO AL {SUMMER_END} (Ultimo check: {ts_str})"]),
+        pad5(["1. WATCHLIST SCALI QSR (MXP, ORY, LGW, BSL, GVA, ecc.)"]),
+        pad5(["Collegamento", "Stato_DB_Routes"]),
     ]
-    if qsr_routes:
-        for o, d in qsr_routes:
-            rt = f"{o}-{d}"
-            mat.append(
-                pad5([
-                    rt,
-                    schedule_summary.get(rt, "N/D"),
-                    min_price_summary.get(rt, "N/D"),
-                ])
-            )
-    else:
-        mat.append(pad5(["Nessuna rotta QSR trovata", "-", "-"]))
+    for dest in WATCH_DESTINATIONS:
+        mat.append(pad5([f"QSR <-> {dest}", watch_status.get(dest, "N/D")]))
 
     mat.extend([
         pad5([]),
-        pad5(["2. ULTIME VARIAZIONI RILEVATE"]),
+        pad5(["2. TUTTE LE ROTTE QSR ATTIVE IN DB"]),
+        pad5(["Rotta", "Stato"]),
+    ])
+    for rt in sorted(qsr_routes.keys()):
+        mat.append(pad5([rt, "ATTIVA"]))
+
+    mat.extend([
+        pad5([]),
+        pad5(["3. ULTIME VARIAZIONI RILEVATE"]),
         pad5(["Timestamp", "Tipo", "Target", "Prima", "Dopo"]),
     ])
     if changes:
@@ -356,11 +267,8 @@ def main():
     spreadsheet = get_spreadsheet()
 
     warmup_session(sess)
-    qsr_routes = fetch_easyjet_qsr_routes(sess)
-    schedule_summary, min_price_summary = fetch_summer27_schedule(sess, qsr_routes)
-    update_sheets_and_diff(
-        spreadsheet, ts_str, qsr_routes, schedule_summary, min_price_summary
-    )
+    qsr_routes, watch_status = fetch_easyjet_qsr_routes(sess)
+    update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, watch_status)
 
 
 if __name__ == "__main__":
