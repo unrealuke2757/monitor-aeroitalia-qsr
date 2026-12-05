@@ -3,12 +3,12 @@ name: Monitoraggio Volotea QSR (Summer 2027)
 on:
   workflow_dispatch:
   schedule:
-    - cron: "15 */2 * * *"
+    - cron: "12,32,52 * * * *"
 
 jobs:
   monitor-volotea-qsr:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
 
     steps:
       - name: Checkout repository
