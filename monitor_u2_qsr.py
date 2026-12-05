@@ -132,6 +132,47 @@ def fetch_easyjet_routes(sess):
     return qsr_routes
 
 
+GIORNI = ["Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"]
+DAILY_URL = "https://www.easyjet.com/api/routepricing/v3/searchfares/GetLowestDailyFares"
+
+
+def fetch_daily(qsr_routes):
+    """Voli in vendita giorno per giorno (lo stesso dato del calendario prezzi del sito): da qui si vedono
+    i giorni della settimana operati, quindi anche una frequenza in più (es. il sabato) appena va in vendita.
+    Richiesta normale, senza camuffamenti: se easyJet la rifiuta si salta e resta il valore precedente."""
+    import requests
+    log("\n=== 2b. VOLI IN VENDITA GIORNO PER GIORNO (GetLowestDailyFares) ===")
+    out = {}
+    for rt in sorted(qsr_routes):
+        o, d = rt.split("-")
+        try:
+            r = requests.get(DAILY_URL, params={"departureAirport": o, "arrivalAirport": d, "currency": "EUR"},
+                             headers={"accept": "application/json", "user-agent": "InfoVoli-FlySalerno/1.0 (monitoraggio operativo QSR)"},
+                             timeout=20)
+            if r.status_code != 200:
+                log(f"   [{rt}] HTTP {r.status_code}: saltata")
+                continue
+            fl = [x for x in r.json() if isinstance(x, dict) and x.get("departureDateTime")]
+        except Exception as e:
+            log(f"   [{rt}] errore {type(e).__name__}: saltata")
+            continue
+        if not fl:
+            out[rt] = "NESSUN VOLO IN VENDITA"
+        else:
+            fl.sort(key=lambda x: x["departureDateTime"])
+            combos = {}
+            for x in fl:
+                dt = datetime.fromisoformat(x["departureDateTime"][:19])
+                combos.setdefault(f"U2 {x.get('flightNumber', '')} {dt:%H:%M}", set()).add(dt.weekday())
+            parts = [f"{k} ({', '.join(GIORNI[g] for g in sorted(v))})" for k, v in sorted(combos.items())]
+            # niente conteggio dei voli: cambierebbe a ogni volo esaurito e manderebbe mail inutili
+            out[rt] = (f"{fl[0]['departureDateTime'][:10]} -> {fl[-1]['departureDateTime'][:10]} | "
+                       + " · ".join(parts))
+        log(f"   [DAILY] {rt}: {out[rt]}")
+        time.sleep(1)
+    return out
+
+
 def fetch_funnel_airports(sess):
     """Interroga /funnel/api/query/search/airports con gli header richiesti ed estrae il nodo QSR e i gruppi *LO/*PA/*MI."""
     log("\n=== 3. SCAVO ANAGRAFICA & BOZZE (funnel/api/query/search/airports) ===")
@@ -248,7 +289,7 @@ def send_gmail_alert(ts_str, changes):
         log(f"[WARN] Errore invio mail Gmail: {e}")
 
 
-def update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, funnel_links):
+def update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, funnel_links, daily=None):
     if spreadsheet is None:
         log("[INFO] GOOGLE_CREDENTIALS_JSON non impostato.")
         return []
@@ -256,6 +297,9 @@ def update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, funnel_links):
     current_kv = {}
     for rt, rng in sorted(qsr_routes.items()):
         current_kv[f"U2_ROUTE|{rt}"] = rng
+
+    for rt, val in (daily or {}).items():
+        current_kv[f"U2_DAYS|{rt}"] = val
 
     if funnel_links:
         current_kv["U2_FUNNEL|QSR_LINKS"] = ", ".join(funnel_links)
@@ -285,6 +329,8 @@ def update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, funnel_links):
     changes = []
     if prev_kv:
         for k in sorted(set(prev_kv.keys()) | set(current_kv.keys())):
+            if k.startswith("U2_DAYS") and (k not in prev_kv or k not in current_kv):
+                continue   # prima lettura, o lettura giornaliera saltata in questo giro: nessuna variazione
             old_v = prev_kv.get(k, "ASSENTE")
             new_v = current_kv.get(k, "RIMOSSO")
             if old_v != new_v:
@@ -317,6 +363,11 @@ def update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, funnel_links):
     ]
     for rt, rng in sorted(qsr_routes.items()):
         mat.append(pad5([rt, rng]))
+
+    if daily:
+        mat.append(pad5(["Giorni in vendita", ""]))
+        for rt, val in sorted(daily.items()):
+            mat.append(pad5([rt, val]))
 
     mat.extend([
         pad5([]),
@@ -351,8 +402,9 @@ def main():
 
     warmup_session(sess)
     qsr_routes = fetch_easyjet_routes(sess)
+    daily = fetch_daily(qsr_routes)
     _, funnel_links = fetch_funnel_airports(sess)
-    update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, funnel_links)
+    update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, funnel_links, daily)
 
 
 if __name__ == "__main__":
