@@ -69,7 +69,7 @@ WATCH_STATIONS = sorted({
     "REG", "PEG", "CUF", "BCN", "MAD", "PMI", "IBZ", "VLC", "AGP", "SVQ",
     "LGW", "STN", "LTN", "LHR", "BRU", "CRL", "AMS", "BER", "MUC", "FRA",
     "VIE", "ZRH", "GVA", "BSL", "PRG", "BUD", "OTP", "BCM", "TIA", "ATH",
-    "JMK", "JTR",
+    "JMK", "JTR", "TRS", "FRL", "LMP", "PNL", "CRV", "EBA",
 })
 
 HEADERS = {
@@ -383,8 +383,10 @@ def save(sh, ts, status, radar=None, summary=None, rows=None, unread=()):
     snap = ws_get(sh, SNAPSHOT_TAB, 500, 3)
     prev = {r[0]: r[1] for r in snap.get_all_values()[1:] if len(r) >= 2 and r[0]}
     FORMATO = "v3"
-    # se il formato è cambiato si ripartono da zero le chiavi XZ_ (niente variazioni finte tra vecchio e nuovo)
-    cur = {k: v for k, v in prev.items() if prev.get("_STATO|formato") == FORMATO or not k.startswith("XZ_")}
+    # si tengono solo le chiavi di questo script (le vecchie FLT|, MKT|, QSR_DAILY| ecc. erano della versione
+    # precedente e non vengono più aggiornate); se il formato è cambiato si riparte da zero anche con le XZ_
+    cur = {k: v for k, v in prev.items()
+           if k.startswith("_STATO") or (k.startswith("XZ_") and prev.get("_STATO|formato") == FORMATO)}
     cur["_STATO|ultimo_giro"] = f"{status} · {ts}"
     changes = []
     if summary:   # giro senza rotte lette: non si tocca niente
@@ -395,8 +397,8 @@ def save(sh, ts, status, radar=None, summary=None, rows=None, unread=()):
         cur["_STATO|formato"] = FORMATO
         if prev.get("_STATO|formato") == FORMATO:   # al primo giro col formato nuovo non si segnala nulla
             for k in sorted(set(cur) | set(prev)):
-                if k.startswith("_STATO") or not k.startswith("XZ_"):
-                    continue
+                if k.startswith("_STATO") or not k.startswith("XZ_") or k not in prev:
+                    continue   # k non in prev = scalo appena aggiunto alla lista: prima lettura, nessuna variazione
                 a, b = prev.get(k, "ASSENTE"), cur.get(k, "ASSENTE")
                 if a != b:
                     tipo, target = k.split("|", 1)
