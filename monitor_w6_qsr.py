@@ -27,6 +27,7 @@ SUMMER_END = date(2027, 10, 30)
 HEADERS = {
     "accept": "application/json, text/plain, */*",
     "accept-language": "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7",
+    "content-type": "application/json;charset=UTF-8",
     "origin": "https://www.wizzair.com",
     "referer": "https://www.wizzair.com/it-it",
 }
@@ -76,7 +77,6 @@ def safe_ws_update(ws, mat, col_end_letter):
 
 
 def discover_api_base(sess):
-    """Estrae dinamicamente l'URL base delle API Wizz Air (es. https://be.wizzair.com/24.x.x/Api)."""
     log("=== 1. RILEVAMENTO VERSIONE API WIZZ AIR ===")
     for url in ("https://www.wizzair.com/it-it", "https://www.wizzair.com/en-gb"):
         try:
@@ -97,7 +97,6 @@ def discover_api_base(sess):
 
 
 def fetch_wizz_qsr_routes(sess, api_base):
-    """Scarica la mappa rotte completa (asset/map) e isola le rotte collegate a QSR."""
     log("\n=== 2. SCARICAMENTO MAPPA ROTTE WIZZ AIR (QSR) ===")
     url = f"{api_base}/asset/map?languageCode=it-it"
     r = sess.get(url, timeout=20)
@@ -138,10 +137,10 @@ def date_chunks(d_start, d_end, step_days=40):
 
 
 def fetch_summer27_timetables(sess, api_base, qsr_routes):
-    """Interroga search/timetable per ogni rotta QSR su tutta la Summer 2027."""
     log(f"\n=== 3. CONTROLLO CALENDARIO SUMMER 2027 ({SUMMER_START} -> {SUMMER_END}) ===")
     url = f"{api_base}/search/timetable"
     schedule_summary = {}
+    first_dates = {}
 
     for o, d in qsr_routes:
         rt = f"{o}-{d}"
@@ -179,11 +178,12 @@ def fetch_summer27_timetables(sess, api_base, qsr_routes):
                     break
             except Exception as e:
                 log(f"   [WARN] Errore su {rt} ({c_from}->{c_to}): {e}")
-            time.sleep(0.6)
+            time.sleep(0.5)
 
         sorted_dts = sorted(found_dates)
         if sorted_dts:
             val = f"APERTO S27 ({len(sorted_dts)} gg: {sorted_dts[0]} -> {sorted_dts[-1]})"
+            first_dates[rt] = sorted_dts[0]
         elif blocked:
             val = "BLOCCATO_WAF (HTTP 403/429)"
         else:
@@ -192,7 +192,76 @@ def fetch_summer27_timetables(sess, api_base, qsr_routes):
         schedule_summary[rt] = val
         log(f"   [W6] {rt}: {val}")
 
-    return schedule_summary
+    return schedule_summary, first_dates
+
+
+def probe_search_details(sess, api_base, first_dates):
+    """Testa search/search sulla prima data disponibile di ogni rotta QSR per estrarre volo, orari, prezzo e posti residui in tariffa."""
+    log("\n=== 4. SONDA DETTAGLI VOLO & POSTI TARIFFA (search/search) ===")
+    url = f"{api_base}/search/search"
+    details = {}
+
+    for rt, dt in sorted(first_dates.items()):
+        o, d = rt.split("-")
+        payload = {
+            "isFlightChange": False,
+            "flightList": [
+                {
+                    "departureStation": o,
+                    "arrivalStation": d,
+                    "departureDate": dt,
+                }
+            ],
+            "adultCount": 1,
+            "childCount": 0,
+            "infantCount": 0,
+            "wdc": False,
+        }
+        try:
+            r = sess.post(url, json=payload, timeout=20)
+            if r.status_code != 200:
+                msg = f"HTTP_{r.status_code} (bloccato o rifiutato)"
+                details[rt] = msg
+                log(f"   [SEARCH] {rt} ({dt}): {msg}")
+                time.sleep(1.0)
+                continue
+
+            body = r.json()
+            flights = body.get("outboundFlights") or []
+            if not flights:
+                details[rt] = f"{dt}: nessun volo in search/search"
+                log(f"   [SEARCH] {rt} ({dt}): nessun volo restituito")
+                continue
+
+            flt = flights[0]
+            carrier = flt.get("carrierCode") or "W6"
+            fnum = flt.get("flightNumber") or "?"
+            std = str(flt.get("departureDateTime") or "")[11:16]
+            sta = str(flt.get("arrivalDateTime") or "")[11:16]
+
+            fares = flt.get("fares") or []
+            price_str = "N/D"
+            seats_str = "N/D"
+            if fares:
+                f0 = fares[0]
+                bp = f0.get("basePrice") or f0.get("fullBasePrice") or {}
+                amt = bp.get("amount")
+                cur = bp.get("currencyCode") or "EUR"
+                if amt is not None:
+                    price_str = f"{amt} {cur}"
+                avail = f0.get("availableCount")
+                if avail is not None:
+                    seats_str = f"bucket_avail={avail}"
+
+            info = f"{dt} | {carrier}{fnum} ({std}->{sta}) | min {price_str} | {seats_str}"
+            details[rt] = info
+            log(f"   [SEARCH OK] {rt}: {info}")
+        except Exception as e:
+            details[rt] = f"ERR_{type(e).__name__}"
+            log(f"   [SEARCH ERR] {rt}: {e}")
+        time.sleep(1.0)
+
+    return details
 
 
 def send_gmail_alert(ts_str, changes):
@@ -229,7 +298,9 @@ def send_gmail_alert(ts_str, changes):
         log(f"[WARN] Errore invio mail Gmail: {e}")
 
 
-def update_sheets_and_diff(spreadsheet, ts_str, qsr_present, qsr_routes, schedule_summary):
+def update_sheets_and_diff(
+    spreadsheet, ts_str, qsr_present, qsr_routes, schedule_summary, search_details
+):
     if spreadsheet is None:
         log("[INFO] GOOGLE_CREDENTIALS_JSON non impostato.")
         return []
@@ -278,15 +349,21 @@ def update_sheets_and_diff(spreadsheet, ts_str, qsr_present, qsr_routes, schedul
 
     mat = [
         pad5([f"MONITORAGGIO WIZZ AIR QSR - SUMMER 2027 (Ultimo check: {ts_str})"]),
-        pad5(["1. ROTTE QSR & STATO SUMMER 2027"]),
-        pad5(["Rotta", "Stato_Summer_2027"]),
+        pad5(["1. ROTTE QSR, STATO SUMMER 2027 & DETTAGLIO VOLO"]),
+        pad5(["Rotta", "Stato_Summer_2027", "Dettaglio_Prima_Data"]),
     ]
     if qsr_routes:
         for o, d in qsr_routes:
             rt = f"{o}-{d}"
-            mat.append(pad5([rt, schedule_summary.get(rt, "N/D")]))
+            mat.append(
+                pad5([
+                    rt,
+                    schedule_summary.get(rt, "N/D"),
+                    search_details.get(rt, "-"),
+                ])
+            )
     else:
-        mat.append(pad5(["Nessuna rotta QSR presente in asset/map", "-"]))
+        mat.append(pad5(["Nessuna rotta QSR presente in asset/map", "-", "-"]))
 
     mat.extend([
         pad5([]),
@@ -312,8 +389,11 @@ def main():
 
     api_base = discover_api_base(sess)
     qsr_present, qsr_routes = fetch_wizz_qsr_routes(sess, api_base)
-    schedule_summary = fetch_summer27_timetables(sess, api_base, qsr_routes)
-    update_sheets_and_diff(spreadsheet, ts_str, qsr_present, qsr_routes, schedule_summary)
+    schedule_summary, first_dates = fetch_summer27_timetables(sess, api_base, qsr_routes)
+    search_details = probe_search_details(sess, api_base, first_dates)
+    update_sheets_and_diff(
+        spreadsheet, ts_str, qsr_present, qsr_routes, schedule_summary, search_details
+    )
 
 
 if __name__ == "__main__":
