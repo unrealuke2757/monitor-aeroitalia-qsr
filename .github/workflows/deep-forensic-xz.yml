@@ -1,12 +1,12 @@
-name: Indagine Forense & Monitoraggio Live Aeroitalia
+name: Deep Forensic Aeroitalia QSR (Summer 2027)
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "0,20,40 * * * *"
 
 jobs:
-  deep-forensic:
+  deep-forensic-xz:
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -20,7 +20,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install requests gspread google-auth
+        run: pip install curl_cffi gspread google-auth
 
       - name: Run deep_forensic_xz.py
         env:
