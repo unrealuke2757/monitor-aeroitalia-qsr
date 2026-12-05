@@ -137,14 +137,16 @@ def date_chunks(d_start, d_end, step_days=40):
 
 
 def fetch_summer27_timetables(sess, api_base, qsr_routes):
-    log(f"\n=== 3. CONTROLLO CALENDARIO SUMMER 2027 ({SUMMER_START} -> {SUMMER_END}) ===")
+    """Interroga search/timetable per ogni rotta QSR ed estrae date operative e prezzo minimo."""
+    log(f"\n=== 3. CONTROLLO CALENDARIO & PREZZI MINIMI SUMMER 2027 ({SUMMER_START} -> {SUMMER_END}) ===")
     url = f"{api_base}/search/timetable"
     schedule_summary = {}
-    first_dates = {}
+    min_price_summary = {}
 
     for o, d in qsr_routes:
         rt = f"{o}-{d}"
         found_dates = set()
+        min_price = None  # tupla (amount, currency, dep_date)
         blocked = False
 
         for c_from, c_to in date_chunks(SUMMER_START, SUMMER_END, step_days=40):
@@ -172,6 +174,12 @@ def fetch_summer27_timetables(sess, api_base, qsr_routes):
                         dep = str(flt.get("departureDate") or "")[:10]
                         if dep:
                             found_dates.add(dep)
+                        price_obj = flt.get("price") or {}
+                        amt = price_obj.get("amount")
+                        cur = price_obj.get("currencyCode") or "EUR"
+                        if amt is not None and amt > 0:
+                            if min_price is None or amt < min_price[0]:
+                                min_price = (float(amt), cur, dep)
                 elif r.status_code in (403, 429):
                     log(f"   [WARN] Blocco HTTP {r.status_code} su {rt} ({c_from}->{c_to})")
                     blocked = True
@@ -183,85 +191,21 @@ def fetch_summer27_timetables(sess, api_base, qsr_routes):
         sorted_dts = sorted(found_dates)
         if sorted_dts:
             val = f"APERTO S27 ({len(sorted_dts)} gg: {sorted_dts[0]} -> {sorted_dts[-1]})"
-            first_dates[rt] = sorted_dts[0]
         elif blocked:
             val = "BLOCCATO_WAF (HTTP 403/429)"
         else:
             val = "CHIUSO (0 voli Summer 2027)"
 
+        if min_price is not None:
+            p_str = f"{min_price[0]:.2f} {min_price[1]} ({min_price[2]})"
+        else:
+            p_str = "N/D"
+
         schedule_summary[rt] = val
-        log(f"   [W6] {rt}: {val}")
+        min_price_summary[rt] = p_str
+        log(f"   [W6] {rt}: {val} | Min: {p_str}")
 
-    return schedule_summary, first_dates
-
-
-def probe_search_details(sess, api_base, first_dates):
-    """Testa search/search sulla prima data disponibile di ogni rotta QSR per estrarre volo, orari, prezzo e posti residui in tariffa."""
-    log("\n=== 4. SONDA DETTAGLI VOLO & POSTI TARIFFA (search/search) ===")
-    url = f"{api_base}/search/search"
-    details = {}
-
-    for rt, dt in sorted(first_dates.items()):
-        o, d = rt.split("-")
-        payload = {
-            "isFlightChange": False,
-            "flightList": [
-                {
-                    "departureStation": o,
-                    "arrivalStation": d,
-                    "departureDate": dt,
-                }
-            ],
-            "adultCount": 1,
-            "childCount": 0,
-            "infantCount": 0,
-            "wdc": False,
-        }
-        try:
-            r = sess.post(url, json=payload, timeout=20)
-            if r.status_code != 200:
-                msg = f"HTTP_{r.status_code} (bloccato o rifiutato)"
-                details[rt] = msg
-                log(f"   [SEARCH] {rt} ({dt}): {msg}")
-                time.sleep(1.0)
-                continue
-
-            body = r.json()
-            flights = body.get("outboundFlights") or []
-            if not flights:
-                details[rt] = f"{dt}: nessun volo in search/search"
-                log(f"   [SEARCH] {rt} ({dt}): nessun volo restituito")
-                continue
-
-            flt = flights[0]
-            carrier = flt.get("carrierCode") or "W6"
-            fnum = flt.get("flightNumber") or "?"
-            std = str(flt.get("departureDateTime") or "")[11:16]
-            sta = str(flt.get("arrivalDateTime") or "")[11:16]
-
-            fares = flt.get("fares") or []
-            price_str = "N/D"
-            seats_str = "N/D"
-            if fares:
-                f0 = fares[0]
-                bp = f0.get("basePrice") or f0.get("fullBasePrice") or {}
-                amt = bp.get("amount")
-                cur = bp.get("currencyCode") or "EUR"
-                if amt is not None:
-                    price_str = f"{amt} {cur}"
-                avail = f0.get("availableCount")
-                if avail is not None:
-                    seats_str = f"bucket_avail={avail}"
-
-            info = f"{dt} | {carrier}{fnum} ({std}->{sta}) | min {price_str} | {seats_str}"
-            details[rt] = info
-            log(f"   [SEARCH OK] {rt}: {info}")
-        except Exception as e:
-            details[rt] = f"ERR_{type(e).__name__}"
-            log(f"   [SEARCH ERR] {rt}: {e}")
-        time.sleep(1.0)
-
-    return details
+    return schedule_summary, min_price_summary
 
 
 def send_gmail_alert(ts_str, changes):
@@ -299,7 +243,7 @@ def send_gmail_alert(ts_str, changes):
 
 
 def update_sheets_and_diff(
-    spreadsheet, ts_str, qsr_present, qsr_routes, schedule_summary, search_details
+    spreadsheet, ts_str, qsr_present, qsr_routes, schedule_summary, min_price_summary
 ):
     if spreadsheet is None:
         log("[INFO] GOOGLE_CREDENTIALS_JSON non impostato.")
@@ -349,8 +293,8 @@ def update_sheets_and_diff(
 
     mat = [
         pad5([f"MONITORAGGIO WIZZ AIR QSR - SUMMER 2027 (Ultimo check: {ts_str})"]),
-        pad5(["1. ROTTE QSR, STATO SUMMER 2027 & DETTAGLIO VOLO"]),
-        pad5(["Rotta", "Stato_Summer_2027", "Dettaglio_Prima_Data"]),
+        pad5(["1. ROTTE QSR, STATO SUMMER 2027 & PREZZO MINIMO"]),
+        pad5(["Rotta", "Stato_Summer_2027", "Prezzo_Minimo_S27"]),
     ]
     if qsr_routes:
         for o, d in qsr_routes:
@@ -359,7 +303,7 @@ def update_sheets_and_diff(
                 pad5([
                     rt,
                     schedule_summary.get(rt, "N/D"),
-                    search_details.get(rt, "-"),
+                    min_price_summary.get(rt, "N/D"),
                 ])
             )
     else:
@@ -389,10 +333,11 @@ def main():
 
     api_base = discover_api_base(sess)
     qsr_present, qsr_routes = fetch_wizz_qsr_routes(sess, api_base)
-    schedule_summary, first_dates = fetch_summer27_timetables(sess, api_base, qsr_routes)
-    search_details = probe_search_details(sess, api_base, first_dates)
+    schedule_summary, min_price_summary = fetch_summer27_timetables(
+        sess, api_base, qsr_routes
+    )
     update_sheets_and_diff(
-        spreadsheet, ts_str, qsr_present, qsr_routes, schedule_summary, search_details
+        spreadsheet, ts_str, qsr_present, qsr_routes, schedule_summary, min_price_summary
     )
 
 
