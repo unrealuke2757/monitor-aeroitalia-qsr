@@ -103,7 +103,6 @@ def fetch_volotea_qsr_routes(sess):
 
     qsr_routes = set()
 
-    # Gestisce sia formato dict {"QSR": ["VRN", ...]} sia lista di oggetti
     if isinstance(data, dict):
         if "QSR" in data and isinstance(data["QSR"], list):
             for dest in data["QSR"]:
