@@ -180,13 +180,42 @@ def read_radar(sess):
     return radar, (sorted(qsr) or QSR_ROUTES_FALLBACK)
 
 
+def leg_states(node, ctx=None, out=None):
+    """Cerca nei dati di disponibilità i nodi della tratta (quelli con 'sold' e 'lid'/'capacity'),
+    come fa monitor_qsr_navitaire.py, portandosi dietro volo, orari e se il viaggio ha tariffe."""
+    ctx = dict(ctx or {})
+    out = [] if out is None else out
+    if isinstance(node, dict):
+        if "fares" in node and node.get("journeyKey"):
+            ctx["fares"] = bool(node.get("fares"))
+        des = node.get("designator")
+        if isinstance(des, dict):
+            ctx["std"] = str(des.get("departure") or ctx.get("std", ""))
+            ctx["sta"] = str(des.get("arrival") or ctx.get("sta", ""))
+        ident = node.get("identifier")
+        if isinstance(ident, dict) and ident.get("identifier"):
+            ctx["flight"] = f"{ident.get('carrierCode') or 'XZ'}{ident['identifier']}"
+        if "sold" in node and any(k in node for k in ("lid", "capacity")):
+            out.append(dict(ctx, lid=node.get("lid", node.get("capacity")), sold=node.get("sold")))
+            return out
+        for v in node.values():
+            leg_states(v, ctx, out)
+    elif isinstance(node, list):
+        for v in node:
+            leg_states(v, ctx, out)
+    return out
+
+
+LAST_ERROR = {}
+
+
 def probe_day(sess, o, d, day):
     """Ritorna (ok, voli). ok=False se la richiesta non è andata a buon fine."""
-    payload = {
+    payload = {   # stessa richiesta di monitor_qsr_navitaire.py
         "origin": o, "destination": d, "beginDate": day,
         "passengers": {"types": [{"type": "ADT", "count": 1}]},
         "codes": {"currencyCode": "EUR"},
-        "filters": {"includeSoldOut": True},
+        "taxesAndFees": 2,
     }
     for attempt in range(2):
         try:
@@ -194,39 +223,32 @@ def probe_day(sess, o, d, day):
             if is_blocked(r):
                 raise Blocked(AVAIL_URL)
             if r.status_code != 200:
-                time.sleep(2 * (attempt + 1))
+                LAST_ERROR["msg"] = f"HTTP {r.status_code}: {(r.text or '')[:200]}"
+                time.sleep(1 + attempt)
                 continue
-            flights = []
-            for res in (r.json().get("data") or {}).get("results") or []:
-                for trip in res.get("trips") or []:
-                    for jl in (trip.get("journeysAvailableByMarket") or {}).values():
-                        for j in jl or []:
-                            des = j.get("designator") or {}
-                            segs = j.get("segments") or []
-                            ident = (segs[0].get("identifier") or {}) if segs else {}
-                            legs = [l for s in segs for l in (s.get("legs") or [])]
-                            info = (legs[0].get("legInfo") or {}) if legs else {}
-                            lid, sold = info.get("lid"), info.get("sold")
-                            if lid == 0:
-                                state = "CHIUSO"
-                            elif j.get("fares"):
-                                state = "IN VENDITA"
-                            elif isinstance(lid, int) and isinstance(sold, int) and sold >= lid > 0:
-                                state = "ESAURITO"
-                            else:
-                                state = "CHIUSO"
-                            flights.append({
-                                "date": day, "route": f"{o}-{d}",
-                                "flight": f"{ident.get('carrierCode', 'XZ')}{ident.get('identifier', '')}",
-                                "std": str(des.get("departure") or "")[11:16],
-                                "sta": str(des.get("arrival") or "")[11:16],
-                                "state": state,
-                            })
+            flights, seen = [], set()
+            for leg in leg_states(r.json()):
+                lid, sold = leg.get("lid"), leg.get("sold")
+                if lid == 0:
+                    state = "CHIUSO"
+                elif leg.get("fares"):
+                    state = "IN VENDITA"
+                elif isinstance(lid, int) and isinstance(sold, int) and sold >= lid > 0:
+                    state = "ESAURITO"
+                else:
+                    state = "CHIUSO"
+                f = {"date": day, "route": f"{o}-{d}", "flight": leg.get("flight", "XZ"),
+                     "std": leg.get("std", "")[11:16], "sta": leg.get("sta", "")[11:16], "state": state}
+                k = (f["flight"], f["std"])
+                if k not in seen:
+                    seen.add(k)
+                    flights.append(f)
             return True, flights
         except Blocked:
             raise
-        except Exception:
-            time.sleep(2 * (attempt + 1))
+        except Exception as e:
+            LAST_ERROR["msg"] = f"{type(e).__name__}: {e}"[:200]
+            time.sleep(1 + attempt)
     return False, []
 
 
@@ -240,11 +262,20 @@ def scan_summer(token, markets):
     sess = new_session(token)
     for o, d in markets:
         rt = f"{o}-{d}"
+        # prova veloce sui primi giorni: se non risponde nessuno è inutile insistere su tutta la stagione
+        test = [probe_day(sess, o, d, day) for day in days[:3]]
+        if not any(ok for ok, _ in test):
+            log(f"[{rt}] richieste rifiutate ({LAST_ERROR.get('msg', '?')}): rotta saltata")
+            unread.append(rt)
+            if len(unread) >= 2 and not summary:
+                log("Le prime rotte non si leggono: giro interrotto, il foglio resta com'era.")
+                break
+            continue
         with ThreadPoolExecutor(max_workers=WORKERS) as ex:
             results = list(ex.map(lambda day: probe_day(sess, o, d, day), days))
         failed = sum(1 for ok, _ in results if not ok)
         if failed > len(days) * MAX_FAIL_RATIO:
-            log(f"[{rt}] {failed}/{len(days)} giorni non letti: rotta saltata, resta il valore precedente")
+            log(f"[{rt}] {failed}/{len(days)} giorni non letti ({LAST_ERROR.get('msg', '?')}): rotta saltata, resta il valore precedente")
             unread.append(rt)
             continue
         by_state = {}
