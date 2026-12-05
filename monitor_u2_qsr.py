@@ -5,7 +5,7 @@ import sys
 import time
 import traceback
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from zoneinfo import ZoneInfo
@@ -179,11 +179,14 @@ SCHED_URL = "https://www.easyjet.com/homepage/api/availability"
 SCHED_GROUPS = {"*PA": "PARIS", "*MI": "MILAN", "*LO": "LONDON"}
 
 
-def fetch_schedule(start="2026-12-01", end="2027-12-31"):
+def fetch_schedule():
     """Programma per gruppo città (lo stesso dato del calendario della home easyJet).
     Ritorna {"QSR-*PA (programma)": "...", ...}: per ogni giorno della settimana prima e ultima data
     e quanti voli, separando andata (da QSR) e ritorno (verso QSR)."""
     import requests
+    # easyJet rifiuta una data di inizio nel passato: si parte da oggi e si guarda avanti 13 mesi
+    today = datetime.now(ROME_TZ).date()
+    start, end = today.isoformat(), (today + timedelta(days=395)).isoformat()
     log("\n=== 2c. PROGRAMMA VOLI ANCHE NON IN VENDITA (calendario home, tutti gli aeroporti) ===")
     out = {}
     for grp, market in SCHED_GROUPS.items():
