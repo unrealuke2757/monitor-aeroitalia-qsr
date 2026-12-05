@@ -118,6 +118,8 @@ def fetch_easyjet_routes(sess):
                 sd = str(node.get("startDate") or "")[:10] or "N/D"
                 ed = str(node.get("endDate") or "")[:10] or "N/D"
                 qsr_routes[f"{o}-{d}"] = f"{sd} -> {ed}"
+                # tutti i campi della rotta nel log: servono per capire se easyJet indica anche i giorni operati
+                log(f"   [ROUTE RAW] {o}-{d}: {json.dumps({k: v for k, v in node.items() if not isinstance(v, (dict, list))}, ensure_ascii=False)[:900]}")
             for v in node.values():
                 walk(v)
         elif isinstance(node, list):
