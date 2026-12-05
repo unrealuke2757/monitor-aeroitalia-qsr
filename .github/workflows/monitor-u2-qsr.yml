@@ -3,7 +3,7 @@ name: Monitoraggio easyJet QSR (Summer 2027)
 on:
   workflow_dispatch:
   schedule:
-    - cron: "45 */3 * * *"
+    - cron: "7,27,47 * * * *"
 
 jobs:
   monitor-easyjet-qsr:
