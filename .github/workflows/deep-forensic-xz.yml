@@ -3,12 +3,17 @@ name: Deep Forensic Aeroitalia QSR (Summer 2027)
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0,20,40 * * * *"
+    # ogni 3 ore (prima ogni 20 minuti: troppe richieste, Cloudflare bloccava)
+    - cron: "17 */3 * * *"
+
+concurrency:
+  group: deep-forensic-xz
+  cancel-in-progress: false
 
 jobs:
   deep-forensic-xz:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -20,7 +25,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install curl_cffi gspread google-auth
+        run: pip install requests gspread google-auth
 
       - name: Run deep_forensic_xz.py
         env:

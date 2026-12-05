@@ -1,9 +1,9 @@
 name: Check-in Aeroitalia QSR
 
+# Avvio automatico tolto: lo script interroga indirizzi "check-in" che il sito Aeroitalia non espone
+# e scriveva ogni 20 minuti "ENDPOINT_NON_ESPOSTO". Resta l'avvio a mano.
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "3,23,43 * * * *"
 
 jobs:
   checkin-xz-qsr:

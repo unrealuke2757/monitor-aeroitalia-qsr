@@ -2,8 +2,14 @@ name: Monitoraggio Voli Aeroitalia QSR
 
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    # una volta l'ora (al minuto 5): ogni lettura della mappa posti tiene un posto nel carrello per qualche minuto,
+    # e ogni 15 minuti era troppo. Alle 8:05 resta il giro completo della winter.
+    - cron: '5 * * * *'
   workflow_dispatch:
+
+concurrency:
+  group: monitor-qsr
+  cancel-in-progress: false
 
 jobs:
   run-monitor:
