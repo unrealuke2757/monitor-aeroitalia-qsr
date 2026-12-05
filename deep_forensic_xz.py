@@ -47,7 +47,10 @@ ALERT_EMAIL = "unrealuke2757@gmail.com"
 SUMMER_START = date(2027, 3, 28)
 SUMMER_END = date(2027, 10, 30)
 
-BASE = "https://booking.aeroitalia.com/api/nsk"
+# stesso indirizzo usato dal sito book.aeroitalia.com e da monitor_qsr_navitaire.py
+# (booking.aeroitalia.com ha il certificato scaduto: la vecchia versione andava avanti solo con verify=False)
+SUB_KEY = "67d318c9d50e453f93860a7600bcb910"
+BASE = "https://aeroitalia-gateway.azure-api.net/dotrezprod/api/nsk"
 TOKEN_URL = f"{BASE}/v1/token"
 STATIONS_URL = f"{BASE}/v1/resources/stations"
 MARKETS_URL = f"{BASE}/v1/resources/markets"
@@ -72,6 +75,9 @@ HEADERS = {
     "accept": "application/json, text/plain, */*",
     "accept-language": "it-IT,it;q=0.9",
     "content-type": "application/json",
+    "ocp-apim-subscription-key": SUB_KEY,
+    "origin": "https://book.aeroitalia.com",
+    "referer": "https://book.aeroitalia.com/",
     "user-agent": "InfoVoli-FlySalerno/1.0 (monitoraggio operativo QSR)",
 }
 
@@ -98,7 +104,7 @@ def new_session(token=None):
     s = requests.Session()
     s.headers.update(HEADERS)
     if token:
-        s.headers["authorization"] = f"Bearer {token}"
+        s.headers["authorization"] = token
     return s
 
 
@@ -154,7 +160,7 @@ def probe_day(sess, o, d, day):
     payload = {
         "origin": o, "destination": d, "beginDate": day,
         "passengers": {"types": [{"type": "ADT", "count": 1}]},
-        "codes": {"currency": "EUR"},
+        "codes": {"currencyCode": "EUR"},
         "filters": {"includeSoldOut": True},
     }
     for attempt in range(2):
