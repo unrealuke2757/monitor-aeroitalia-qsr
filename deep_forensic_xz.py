@@ -31,7 +31,6 @@ STATIONS_URL = f"{DOTREZ_BASE}/v1/resources/stations"
 MARKETS_URL = f"{DOTREZ_BASE}/v1/resources/markets"
 AVAIL_URL = f"{DOTREZ_BASE}/v4/availability/search/simple"
 
-# 65 scali radar extra (inclusi SJJ, NCE, MRS) per intercettare ASSENTE -> BOZZA -> ATTIVA
 WATCH_STATIONS = sorted({
     "QSR", "SJJ", "NCE", "MRS", "LYS", "PAR", "ORY", "CDG", "BVA", "NTE",
     "BOD", "TLS", "LIL", "SXB", "MXP", "BGY", "LIN", "FCO", "CIA", "NAP",
@@ -146,7 +145,6 @@ def fetch_stations_and_markets(sess):
             if "QSR" in (o, d):
                 qsr_markets.add((o, d))
 
-    # Classifica le stazioni radar: ASSENTE / BOZZA (in anagrafica ma 0 mercati) / ATTIVA (in mercati)
     radar_status = {}
     for code in WATCH_STATIONS:
         if code in active_stations_in_markets:
@@ -173,7 +171,6 @@ def iter_dates(d_start, d_end):
 
 
 def scan_qsr_summer27_lid0(token, qsr_markets):
-    """Scansione giornaliera Summer 2027 sui mercati QSR con includeSoldOut=true per intercettare voli a LID=0."""
     log(f"\n=== 3. SCANSIONE GIORNALIERA SUMMER 2027 QSR (LID=0 INCLUSI: {SUMMER_START} -> {SUMMER_END}) ===")
     if not qsr_markets:
         log("   Nessun mercato QSR presente in DotRez.")
@@ -273,7 +270,6 @@ def send_gmail_alert(ts_str, changes):
         log("[INFO] Nessuna variazione Aeroitalia: nessuna mail inviata.")
         return
 
-    # Include variazioni QSR + qualsiasi cambio stato stazioni (es. BOZZA -> ATTIVA)
     alert_changes = []
     for row in changes:
         _, tipo, target, old_v, new_v = row
@@ -368,7 +364,6 @@ def update_sheets_and_diff(spreadsheet, ts_str, radar_status, qsr_summary, tracc
     ]
     safe_ws_update(ws_snap, snap_mat, "C")
 
-    # Aggiorna Changelog_Live_XZ
     try:
         ws_chg = spreadsheet.worksheet(CHANGELOG_TAB)
     except gspread.WorksheetNotFound:
@@ -381,7 +376,6 @@ def update_sheets_and_diff(spreadsheet, ts_str, radar_status, qsr_summary, tracc
         ws_chg.append_rows(changes, value_input_option="USER_ENTERED")
         log(f"[OK] Aggiunte {len(changes)} righe a '{CHANGELOG_TAB}'.")
 
-    # Aggiorna Tracce_Caricamento_XZ
     try:
         ws_tr = spreadsheet.worksheet(TRACCE_TAB)
     except gspread.WorksheetNotFound:
