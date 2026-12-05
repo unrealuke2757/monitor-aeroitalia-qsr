@@ -231,4 +231,148 @@ def send_gmail_alert(ts_str, changes):
 
     app_password = os.environ.get("GMAIL_APP_PASSWORD", "").strip()
     if not app_password:
-        log("[WARN] GMAIL_
+        log("[WARN] GMAIL_APP_PASSWORD non impostata nei Secrets di GitHub.")
+        return
+
+    subject = f"[ALERT EASYJET QSR] {len(changes)} variazioni rilevate - {ts_str}"
+    lines = [
+        f"Rilevate {len(changes)} variazioni easyJet su Salerno (QSR) alle {ts_str}:",
+        "",
+    ]
+    for _, tipo, target, old_v, new_v in changes:
+        lines.append(f"- [{tipo}] {target}: {old_v} -> {new_v}")
+
+    msg = MIMEMultipart()
+    msg["From"] = ALERT_EMAIL
+    msg["To"] = ALERT_EMAIL
+    msg["Subject"] = subject
+    msg.attach(MIMEText("\n".join(lines), "plain", "utf-8"))
+
+    try:
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:
+            server.starttls()
+            server.login(ALERT_EMAIL, app_password)
+            server.send_message(msg)
+        log(f"[OK] Mail inviata a {ALERT_EMAIL}.")
+    except Exception as e:
+        log(f"[WARN] Errore invio mail Gmail: {e}")
+
+
+def update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, monthly_hits):
+    if spreadsheet is None:
+        log("[INFO] GOOGLE_CREDENTIALS_JSON non impostato.")
+        return []
+
+    current_kv = {}
+    for rt, rng in sorted(qsr_routes.items()):
+        current_kv[f"U2_ROUTE|{rt}"] = rng
+
+    for dest in WATCH_TARGETS:
+        out_ok = f"QSR-{dest}" in qsr_routes
+        in_ok = f"{dest}-QSR" in qsr_routes
+        if out_ok and in_ok:
+            st = f"ATTIVA ({qsr_routes[f'QSR-{dest}']})"
+        elif out_ok or in_ok:
+            st = "PARZIALE"
+        else:
+            st = "NON_CARICATA"
+        current_kv[f"U2_WATCH|QSR-{dest}"] = st
+
+    for rt, val in sorted(monthly_hits.items()):
+        if val.startswith("TROVATO"):
+            current_kv[f"U2_MONTHLY|{rt}"] = val
+
+    try:
+        ws_snap = spreadsheet.worksheet(SNAPSHOT_TAB)
+    except gspread.WorksheetNotFound:
+        ws_snap = spreadsheet.add_worksheet(title=SNAPSHOT_TAB, rows=500, cols=3)
+
+    prev_rows = ws_snap.get_all_values()
+    prev_kv = {r[0]: r[1] for r in prev_rows[1:] if len(r) >= 2 and r[0]}
+
+    changes = []
+    if prev_kv:
+        for k in sorted(set(prev_kv.keys()) | set(current_kv.keys())):
+            old_v = prev_kv.get(k, "ASSENTE")
+            new_v = current_kv.get(k, "RIMOSSO")
+            if old_v != new_v:
+                tipo, target = k.split("|", 1)
+                changes.append([ts_str, tipo, target, old_v, new_v])
+                log(f"   [DIFF U2] [{tipo}] {target}: {old_v} -> {new_v}")
+
+    send_gmail_alert(ts_str, changes)
+
+    snap_mat = [["Chiave", "Valore", "Aggiornato"]] + [
+        [k, current_kv[k], ts_str] for k in sorted(current_kv.keys())
+    ]
+    safe_ws_update(ws_snap, snap_mat, "C")
+
+    try:
+        ws_live = spreadsheet.worksheet(LIVE_TAB)
+    except gspread.WorksheetNotFound:
+        ws_live = spreadsheet.add_worksheet(title=LIVE_TAB, rows=500, cols=5)
+
+    def pad5(row):
+        r = list(row)
+        while len(r) < 5:
+            r.append("")
+        return r[:5]
+
+    mat = [
+        pad5([f"MONITORAGGIO EASYJET QSR - FORENSE FINO AL {SUMMER_END} (Ultimo check: {ts_str})"]),
+        pad5(["1. ROTTE QSR IN VENDITA (START -> END)"]),
+        pad5(["Rotta", "Finestra_Vendita"]),
+    ]
+    for rt, rng in sorted(qsr_routes.items()):
+        mat.append(pad5([rt, rng]))
+
+    mat.extend([
+        pad5([]),
+        pad5(["2. WATCHLIST SCALI & CODICI AREA (LON, PAR, MIL, LGW, BSL, GVA)"]),
+        pad5(["Target", "Stato_Routes_DB", "Sonda_Mensile_S27"]),
+    ])
+    for dest in WATCH_TARGETS:
+        rt = f"QSR-{dest}"
+        mat.append(
+            pad5([
+                rt,
+                current_kv.get(f"U2_WATCH|{rt}", "N/D"),
+                monthly_hits.get(rt, "-"),
+            ])
+        )
+
+    mat.extend([
+        pad5([]),
+        pad5(["3. ULTIME VARIAZIONI RILEVATE"]),
+        pad5(["Timestamp", "Tipo", "Target", "Prima", "Dopo"]),
+    ])
+    if changes:
+        for ch in changes:
+            mat.append(pad5(ch))
+    else:
+        mat.append(pad5([ts_str, "CHECK", "Nessuna variazione", "-", "-"]))
+
+    if safe_ws_update(ws_live, mat, "E"):
+        log(f"[OK] Aggiornato '{LIVE_TAB}' ({len(changes)} variazioni).")
+    return changes
+
+
+def main():
+    ts_str = datetime.now(ROME_TZ).strftime("%Y-%m-%d %H:%M")
+    log(f"[START] Monitoraggio Forense easyJet QSR ({ts_str})\n")
+    sess = make_session()
+    spreadsheet = get_spreadsheet()
+
+    warmup_session(sess)
+    qsr_routes = fetch_easyjet_routes(sess)
+    probe_funnel_airports(sess)
+    monthly_hits = probe_monthly_fares_forced(sess)
+    update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, monthly_hits)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        traceback.print_exc(file=sys.stdout)
+        sys.exit(1)
