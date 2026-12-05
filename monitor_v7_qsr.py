@@ -77,7 +77,6 @@ def get_spreadsheet():
 def safe_ws_update(ws, mat, col_end_letter):
     for attempt in range(3):
         try:
-            ws.clear()
             if len(mat) > ws.row_count:
                 ws.add_rows(len(mat) - ws.row_count + 50)
             ws.update(
@@ -85,6 +84,8 @@ def safe_ws_update(ws, mat, col_end_letter):
                 range_name=f"A1:{col_end_letter}{len(mat)}",
                 value_input_option="USER_ENTERED",
             )
+            if ws.row_count > len(mat):
+                ws.batch_clear([f"A{len(mat) + 1}:{col_end_letter}{ws.row_count}"])
             return True
         except Exception as e:
             wait = 3 * (attempt + 1)
@@ -94,28 +95,52 @@ def safe_ws_update(ws, mat, col_end_letter):
     return False
 
 
-def extract_dates_from_payload(payload):
-    """Estrae tutte le date YYYY-MM-DD dal file _schedule.json di Volotea."""
-    dates = set()
+GIORNI = ["Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"]
 
-    def walk(node):
-        if isinstance(node, str):
-            s = node[:10]
-            if len(s) == 10 and s[4] == "-" and s[7] == "-" and s[:4].isdigit():
-                dates.add(s)
-        elif isinstance(node, dict):
-            for k, v in node.items():
-                if isinstance(k, str) and len(k) == 10 and k[4] == "-" and k[7] == "-":
-                    dates.add(k)
-                walk(v)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
 
-    walk(payload)
-    all_dates = sorted(dates)
-    s27_dates = [d for d in all_dates if SUMMER_START <= d <= SUMMER_END]
-    return all_dates, s27_dates
+def parse_schedule(payload, rt=None):
+    """Legge i voli dal file {O}-{D}_schedule.json di Volotea.
+    Le date nel file sono nel formato 202709041915 (anno, mese, giorno, ora, minuti), senza trattini:
+    la versione precedente cercava solo date tipo 2027-09-04 e quindi trovava sempre 0 date.
+    Il file di una rotta contiene a volte anche la tratta inversa: si tengono solo i voli della rotta richiesta."""
+    flights = []
+    if not isinstance(payload, dict):
+        return flights
+    for key, lst in payload.items():
+        if rt and key != rt:
+            continue
+        for f in lst or []:
+            if not isinstance(f, dict):
+                continue
+            dep = str(f.get("Departure") or "")
+            if len(dep) < 12 or not dep[:12].isdigit():
+                continue
+            day = f"{dep[:4]}-{dep[4:6]}-{dep[6:8]}"
+            flights.append({
+                "date": day,
+                "time": f"{dep[8:10]}:{dep[10:12]}",
+                "flight": f"{f.get('CarrierCode') or 'V7'} {f.get('FlightNumber') or ''}",
+                "seats": f.get("AvailableSeats"),
+            })
+    flights.sort(key=lambda x: (x["date"], x["time"]))
+    return flights
+
+
+def weekdays(flights):
+    ds = sorted({datetime.strptime(f["date"], "%Y-%m-%d").weekday() for f in flights})
+    return ", ".join(GIORNI[d] for d in ds)
+
+
+def describe(flights):
+    """Riassunto stabile (cambia solo se cambiano davvero date, giorni, orari o numeri volo)."""
+    s27 = [f for f in flights if SUMMER_START <= f["date"] <= SUMMER_END]
+    if s27:
+        voli = sorted({f"{f['flight']} {f['time']}" for f in s27})
+        return (f"APERTO S27: {len(s27)} voli, {s27[0]['date']} -> {s27[-1]['date']} | "
+                f"giorni: {weekdays(s27)} | {', '.join(voli)}")
+    if flights:
+        return f"NON IN VENDITA S27 (nel file solo voli vecchi, ultimo {flights[-1]['date']})"
+    return "NON IN VENDITA S27 (file vuoto)"
 
 
 def sanity_check_cdn(sess):
@@ -124,11 +149,10 @@ def sanity_check_cdn(sess):
     r = sess.get(url, timeout=15)
     if r.status_code != 200:
         raise RuntimeError(f"Sanity check fallito su GOA-NAP: HTTP {r.status_code}")
-    all_d, s27_d = extract_dates_from_payload(r.json())
-    log(
-        f"[OK] Sanity check CDN Volotea (GOA-NAP): HTTP 200 | "
-        f"{len(all_d)} date totali ({len(s27_d)} in Summer 2027)"
-    )
+    fl = parse_schedule(r.json(), "GOA-NAP")
+    log(f"[OK] Sanity check CDN Volotea (GOA-NAP): HTTP 200 | {len(fl)} voli | {describe(fl)}")
+    if not fl:
+        raise RuntimeError("Sanity check: GOA-NAP senza voli leggibili, formato del file cambiato?")
 
 
 def scan_qsr_cdn_schedules():
@@ -149,30 +173,23 @@ def scan_qsr_cdn_schedules():
             sess = make_session()
             r = sess.get(url, timeout=12)
             if r.status_code == 200:
-                all_d, s27_d = extract_dates_from_payload(r.json())
-                return (f"{o}-{d}", all_d, s27_d)
+                return (f"{o}-{d}", parse_schedule(r.json(), f"{o}-{d}"))
         except Exception:
             pass
         return None
 
     found = {}
-    with ThreadPoolExecutor(max_workers=15) as ex:
+    with ThreadPoolExecutor(max_workers=6) as ex:
         futs = [ex.submit(probe_pair, o, d) for (o, d) in pairs]
         for fut in as_completed(futs):
             res = fut.result()
             if res:
-                rt, all_d, s27_d = res
-                if s27_d:
-                    summary = (
-                        f"APERTO S27 ({len(s27_d)} gg: {s27_d[0]} -> {s27_d[-1]} | "
-                        f"tot {len(all_d)} gg)"
-                    )
-                elif all_d:
-                    summary = f"FILE PRESENTE ({len(all_d)} gg: {all_d[0]} -> {all_d[-1]}, 0 in S27)"
-                else:
-                    summary = "FILE PRESENTE (0 date)"
-                found[rt] = summary
-                log(f"   [!!! V7 QSR TROVATO !!!] {rt}: {summary}")
+                rt, fl = res
+                found[rt] = describe(fl)
+                log(f"   [V7 QSR] {rt}: {found[rt]}")
+                for f in fl:
+                    if SUMMER_START <= f["date"] <= SUMMER_END:
+                        log(f"      {f['date']} ({GIORNI[datetime.strptime(f['date'], '%Y-%m-%d').weekday()]}) {f['time']} {f['flight']} posti {f['seats']}")
 
     if not found:
         log("   Nessun file _schedule.json attivo rilevato per QSR.")
@@ -233,9 +250,13 @@ def update_sheets_and_diff(spreadsheet, ts_str, found_qsr):
     prev_rows = ws_snap.get_all_values()
     prev_kv = {r[0]: r[1] for r in prev_rows[1:] if len(r) >= 2 and r[0]}
 
+    # al primo giro col formato nuovo (date lette davvero) non si segnala nulla: cambierebbero tutte le righe
+    current_kv["V7_META|formato"] = "v2"
     changes = []
-    if prev_kv:
+    if prev_kv and prev_kv.get("V7_META|formato") == "v2":
         for k in sorted(set(prev_kv.keys()) | set(current_kv.keys())):
+            if k.startswith("V7_META"):
+                continue
             old_v = prev_kv.get(k, "ASSENTE")
             new_v = current_kv.get(k, "RIMOSSO")
             if old_v != new_v:
