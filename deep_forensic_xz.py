@@ -150,8 +150,9 @@ def get_values(sess, url):
     return data
 
 
-# rotte QSR lette comunque se l'elenco dei mercati non è disponibile
-QSR_ROUTES_FALLBACK = [(a, b) for x in ("LIN", "MXP", "GOA", "TRS", "TRN") for a, b in (("QSR", x), (x, "QSR"))]
+# se l'elenco dei mercati non è disponibile si prova QSR con tutti gli scali della lista:
+# un mercato che non esiste risponde subito "InvalidMarket", quindi costa una sola richiesta
+QSR_ROUTES_FALLBACK = [(a, b) for x in WATCH_STATIONS if x != "QSR" for a, b in (("QSR", x), (x, "QSR"))]
 
 
 def read_radar(sess):
@@ -222,6 +223,8 @@ def probe_day(sess, o, d, day):
             r = sess.post(AVAIL_URL, json=payload, timeout=20)
             if is_blocked(r):
                 raise Blocked(AVAIL_URL)
+            if r.status_code == 400 and "InvalidMarket" in (r.text or ""):
+                return None, []   # il mercato non esiste in Aeroitalia
             if r.status_code != 200:
                 LAST_ERROR["msg"] = f"HTTP {r.status_code}: {(r.text or '')[:200]}"
                 time.sleep(1 + attempt)
@@ -263,7 +266,11 @@ def scan_summer(token, markets):
     for o, d in markets:
         rt = f"{o}-{d}"
         # prova veloce sui primi giorni: se non risponde nessuno è inutile insistere su tutta la stagione
-        test = [probe_day(sess, o, d, day) for day in days[:3]]
+        test = [probe_day(sess, o, d, days[0])]
+        if test[0][0] is None:
+            summary[rt] = "MERCATO NON ESISTENTE"
+            continue
+        test += [probe_day(sess, o, d, day) for day in days[1:3]]
         if not any(ok for ok, _ in test):
             log(f"[{rt}] richieste rifiutate ({LAST_ERROR.get('msg', '?')}): rotta saltata")
             unread.append(rt)
@@ -375,16 +382,18 @@ def send_mail(ts, changes):
 def save(sh, ts, status, radar=None, summary=None, rows=None, unread=()):
     snap = ws_get(sh, SNAPSHOT_TAB, 500, 3)
     prev = {r[0]: r[1] for r in snap.get_all_values()[1:] if len(r) >= 2 and r[0]}
-    cur = dict(prev)
+    FORMATO = "v3"
+    # se il formato è cambiato si ripartono da zero le chiavi XZ_ (niente variazioni finte tra vecchio e nuovo)
+    cur = {k: v for k, v in prev.items() if prev.get("_STATO|formato") == FORMATO or not k.startswith("XZ_")}
     cur["_STATO|ultimo_giro"] = f"{status} · {ts}"
     changes = []
-    if summary is not None:
+    if summary:   # giro senza rotte lette: non si tocca niente
         if radar:
             cur.update({f"XZ_RADAR|{c}": v for c, v in radar.items()})
         cur.update({f"XZ_QSR|{rt}": v for rt, v in summary.items()})
         # le rotte non lette restano col valore precedente (nessuna variazione)
-        cur["_STATO|formato"] = "v2"
-        if prev.get("_STATO|formato") == "v2":   # al primo giro col formato nuovo non si segnala nulla
+        cur["_STATO|formato"] = FORMATO
+        if prev.get("_STATO|formato") == FORMATO:   # al primo giro col formato nuovo non si segnala nulla
             for k in sorted(set(cur) | set(prev)):
                 if k.startswith("_STATO") or not k.startswith("XZ_"):
                     continue
