@@ -396,8 +396,14 @@ def send_mail(ts, changes):
         return
     activation = any(c[4] == "BOZZA" and c[5] == "ATTIVA" for c in changes)
     new_route = any(c[2] == "XZ_NET" and c[5] == "ATTIVO" for c in changes)
-    tag = ("[!!! NUOVA ROTTA AEROITALIA !!!]" if new_route else "[!!! ATTIVAZIONE AEROITALIA !!!]" if activation
-           else "[ALERT AEROITALIA]")
+    # idee annunciate da Intrieri per Salerno: Marsiglia/Nizza, Olbia, Bucarest
+    hot = [c[3] for c in changes if (c[2] == "XZ_NET" and "QSR" in c[3]
+           and any(x in c[3] for x in ("MRS", "NCE", "OLB", "OTP"))) or (c[2] == "XZ_STA" and c[3] in ("MRS", "NCE"))]
+    qsr_new = any(c[2] == "XZ_NET" and "QSR" in c[3] for c in changes)
+    tag = (f"[!!! SALERNO: {', '.join(sorted(set(hot)))} !!!]" if hot
+           else "[!!! NUOVO MERCATO SU SALERNO !!!]" if qsr_new
+           else "[!!! NUOVA ROTTA AEROITALIA !!!]" if new_route
+           else "[!!! ATTIVAZIONE AEROITALIA !!!]" if activation else "[ALERT AEROITALIA]")
     subject = f"{tag} {len(changes)} variazioni - {ts}"
     text = f"Variazioni Aeroitalia rilevate alle {ts}:\n\n" + "\n".join(f"- [{c[2]}] {c[3]}: {c[4]} -> {c[5]}" for c in changes)
     msg = MIMEText(text, "plain", "utf-8")
