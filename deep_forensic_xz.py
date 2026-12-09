@@ -54,7 +54,7 @@ BASE = "https://aeroitalia-gateway.azure-api.net/dotrezprod/api/nsk"
 TOKEN_URLS = (f"{BASE}/v1/token", f"{BASE}/v2/token")
 ANON_TOKEN_URL = "https://aeroitalia-gateway.azure-api.net/mobileappprod-api/api/user/v1/website/anonymousToken"
 STATIONS_URL = f"{BASE}/v1/resources/stations"
-MARKETS_URL = f"{BASE}/v1/resources/markets"
+MARKETS_URL = f"{BASE}/v2/resources/markets"   # sul gateway la v1 non esiste (404)
 AVAIL_URL = f"{BASE}/v4/availability/search/simple"
 
 WORKERS = 4                 # richieste in parallelo: poche, per non stressare il sito
@@ -165,19 +165,24 @@ def read_radar(sess):
         log(f"elenco stazioni/mercati non leggibile ({e}): radar saltato, si controllano le rotte QSR note")
         return None, QSR_ROUTES_FALLBACK
     known = {str(s.get("stationCode") or s.get("code") or "").upper() for s in stations if isinstance(s, dict)}
-    active, qsr = set(), set()
+    active, qsr, qsr_state = set(), set(), {}
     for m in markets:
         if not isinstance(m, dict):
             continue
         o = str(m.get("origin") or m.get("locationCode") or "").upper()
         d = str(m.get("destination") or m.get("travelLocationCode") or "").upper()
         if len(o) == 3 and len(d) == 3:
-            active.update((o, d))
+            off = bool(m.get("inActive"))
+            if not off:
+                active.update((o, d))
             if "QSR" in (o, d):
                 qsr.add((o, d))
+                # mercato attivo = prenotabile; inattivo = creato ma spento (bozza o rotta chiusa)
+                qsr_state[f"MKT {o}-{d}"] = "BOZZA (inattivo)" if off else "ATTIVO"
     radar = {c: ("ATTIVA" if c in active else "BOZZA" if c in known else "ASSENTE") for c in WATCH_STATIONS}
+    radar.update(qsr_state)
     log(f"stazioni attive: {sum(v == 'ATTIVA' for v in radar.values())} · in bozza: {[c for c, v in radar.items() if v == 'BOZZA']}")
-    log(f"mercati QSR: {sorted(f'{o}-{d}' for o, d in qsr)}")
+    log(f"mercati QSR: {', '.join(f'{k[4:]} {v}' for k, v in sorted(qsr_state.items()))}")
     return radar, (sorted(qsr) or QSR_ROUTES_FALLBACK)
 
 
