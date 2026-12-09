@@ -155,6 +155,11 @@ def get_values(sess, url):
 QSR_ROUTES_FALLBACK = [(a, b) for x in WATCH_STATIONS if x != "QSR" for a, b in (("QSR", x), (x, "QSR"))]
 
 
+NETWORK_TAB = "Rete_Aeroitalia"
+NET = {}        # stato di tutta la rete: XZ_NET|O-D (mercati) e XZ_STA|COD (scali attivi), riempito da read_radar
+NET_ROWS = []   # righe per la scheda Rete_Aeroitalia
+
+
 def read_radar(sess):
     try:
         stations = get_values(sess, STATIONS_URL)
@@ -165,6 +170,27 @@ def read_radar(sess):
         log(f"elenco stazioni/mercati non leggibile ({e}): radar saltato, si controllano le rotte QSR note")
         return None, QSR_ROUTES_FALLBACK
     known = {str(s.get("stationCode") or s.get("code") or "").upper() for s in stations if isinstance(s, dict)}
+    # ---- tutta la rete Aeroitalia: ogni mercato (attivo o spento) e ogni scalo attivo
+    names = {str(s.get("stationCode") or "").upper(): str(s.get("shortName") or s.get("fullName") or "").strip()
+             for s in stations if isinstance(s, dict)}
+    NET.clear()
+    NET_ROWS.clear()
+    for s in stations:
+        if isinstance(s, dict) and s.get("stationCode") and not s.get("inActive"):
+            c = str(s["stationCode"]).upper()
+            NET[f"XZ_STA|{c}"] = f"ATTIVA ({names.get(c, '')})"
+    for m in markets:
+        if not isinstance(m, dict):
+            continue
+        o, d = str(m.get("locationCode") or "").upper(), str(m.get("travelLocationCode") or "").upper()
+        if len(o) == 3 and len(d) == 3:
+            st = "INATTIVO" if m.get("inActive") else "ATTIVO"
+            NET[f"XZ_NET|{o}-{d}"] = st
+            NET_ROWS.append([o, d, names.get(o, ""), names.get(d, ""), st])
+    NET_ROWS.sort(key=lambda r: (r[4] != "ATTIVO", r[0], r[1]))
+    n_act = sum(1 for r in NET_ROWS if r[4] == "ATTIVO")
+    log(f"rete Aeroitalia: {sum(1 for k in NET if k.startswith('XZ_STA|'))} scali attivi, "
+        f"{n_act} mercati attivi su {len(NET_ROWS)}")
     active, qsr, qsr_state = set(), set(), {}
     for m in markets:
         if not isinstance(m, dict):
@@ -369,7 +395,10 @@ def send_mail(ts, changes):
     if not changes or not pw:
         return
     activation = any(c[4] == "BOZZA" and c[5] == "ATTIVA" for c in changes)
-    subject = f"{'[!!! ATTIVAZIONE AEROITALIA !!!]' if activation else '[ALERT AEROITALIA QSR]'} {len(changes)} variazioni - {ts}"
+    new_route = any(c[2] == "XZ_NET" and c[5] == "ATTIVO" for c in changes)
+    tag = ("[!!! NUOVA ROTTA AEROITALIA !!!]" if new_route else "[!!! ATTIVAZIONE AEROITALIA !!!]" if activation
+           else "[ALERT AEROITALIA]")
+    subject = f"{tag} {len(changes)} variazioni - {ts}"
     text = f"Variazioni Aeroitalia rilevate alle {ts}:\n\n" + "\n".join(f"- [{c[2]}] {c[3]}: {c[4]} -> {c[5]}" for c in changes)
     msg = MIMEText(text, "plain", "utf-8")
     msg["From"] = msg["To"] = ALERT_EMAIL
@@ -398,16 +427,28 @@ def save(sh, ts, status, radar=None, summary=None, rows=None, unread=()):
         if radar:
             cur.update({f"XZ_RADAR|{c}": v for c, v in radar.items()})
         cur.update({f"XZ_QSR|{rt}": v for rt, v in summary.items()})
+        if NET:
+            # mercati spariti dall'elenco e scali non più attivi
+            for k in list(cur):
+                if k.startswith("XZ_NET|") and k not in NET:
+                    cur[k] = "RIMOSSO"
+                elif k.startswith("XZ_STA|") and k not in NET:
+                    cur[k] = "INATTIVA"
+            cur.update(NET)
+        net_base = {pre: any(k.startswith(pre) for k in prev) for pre in ("XZ_NET|", "XZ_STA|")}
         # le rotte non lette restano col valore precedente (nessuna variazione)
         cur["_STATO|formato"] = FORMATO
         if prev.get("_STATO|formato") == FORMATO:   # al primo giro col formato nuovo non si segnala nulla
             for k in sorted(set(cur) | set(prev)):
-                if k.startswith("_STATO") or not k.startswith("XZ_") or k not in prev:
-                    continue   # k non in prev = scalo appena aggiunto alla lista: prima lettura, nessuna variazione
+                if k.startswith("_STATO") or not k.startswith("XZ_"):
+                    continue
+                if k not in prev and not net_base.get(k[:7]):
+                    continue   # prima lettura (scalo appena aggiunto alla lista o rete letta la prima volta): nessuna variazione
                 a, b = prev.get(k, "ASSENTE"), cur.get(k, "ASSENTE")
                 if a != b:
                     tipo, target = k.split("|", 1)
-                    changes.append([ts, "QSR" if tipo == "XZ_QSR" else "RADAR", tipo, target, a, b])
+                    amb = "QSR" if tipo == "XZ_QSR" or "QSR" in target else "RETE" if tipo in ("XZ_NET", "XZ_STA") else "RADAR"
+                    changes.append([ts, amb, tipo, target, a, b])
     ws_write(snap, [["Chiave", "Valore", "Aggiornato"]] + [[k, v, ts] for k, v in sorted(cur.items())])
     chg = ws_get(sh, CHANGELOG_TAB)
     clean_changelog(chg)
@@ -415,6 +456,10 @@ def save(sh, ts, status, radar=None, summary=None, rows=None, unread=()):
         chg.append_rows(changes, value_input_option="USER_ENTERED")
         log(f"{len(changes)} variazioni scritte nel Changelog")
         send_mail(ts, changes)
+    if NET_ROWS:
+        ws_write(ws_get(sh, NETWORK_TAB, 1600, 5),
+                 [[f"RETE AEROITALIA · {sum(1 for r in NET_ROWS if r[4] == 'ATTIVO')} mercati attivi · ultimo giro {ts}", "", "", "", ""],
+                  ["Da", "A", "Scalo partenza", "Scalo arrivo", "Stato"]] + NET_ROWS)
     if rows is not None:
         ws_write(ws_get(sh, TRACCE_TAB, 2000, 5),
                  [[f"TRACCE CARICAMENTO AEROITALIA QSR · SUMMER 2027 · ultimo giro {ts}", "", "", "", ""],
