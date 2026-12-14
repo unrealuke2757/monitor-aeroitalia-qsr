@@ -400,7 +400,15 @@ def send_mail(ts, changes):
     hot = [c[3] for c in changes if (c[2] == "XZ_NET" and "QSR" in c[3]
            and any(x in c[3] for x in ("MRS", "NCE", "OLB", "OTP"))) or (c[2] == "XZ_STA" and c[3] in ("MRS", "NCE"))]
     qsr_new = any(c[2] == "XZ_NET" and "QSR" in c[3] for c in changes)
-    tag = (f"[!!! SALERNO: {', '.join(sorted(set(hot)))} !!!]" if hot
+    # voli tolti o rotta chiusa su Salerno: mercato QSR da attivo a inattivo/rimosso, oppure meno giorni con voli
+    import re
+    def _gg(v):
+        return sum(int(n) for n in re.findall(r"(\d+) gg", v or ""))
+    cut = sorted({c[3] for c in changes
+                  if (c[2] == "XZ_NET" and "QSR" in c[3] and c[4] == "ATTIVO" and c[5] in ("INATTIVO", "RIMOSSO"))
+                  or (c[2] == "XZ_QSR" and _gg(c[4]) > _gg(c[5]))})
+    tag = (f"[!!! SALERNO: VOLI TOLTI {', '.join(cut)} !!!]" if cut
+           else f"[!!! SALERNO: {', '.join(sorted(set(hot)))} !!!]" if hot
            else "[!!! NUOVO MERCATO SU SALERNO !!!]" if qsr_new
            else "[!!! NUOVA ROTTA AEROITALIA !!!]" if new_route
            else "[!!! ATTIVAZIONE AEROITALIA !!!]" if activation else "[ALERT AEROITALIA]")
