@@ -301,6 +301,147 @@ def fetch_funnel_airports(sess):
     return qsr_node or {}, sorted_links
 
 
+import re
+
+# ---------------------------------------------------------------- testo della mail (in italiano chiaro)
+GG_IT = {"Lun": "lunedì", "Mar": "martedì", "Mer": "mercoledì", "Gio": "giovedì",
+         "Ven": "venerdì", "Sab": "sabato", "Dom": "domenica"}
+APT_IT = {"QSR": "Salerno", "ORY": "Parigi Orly", "CDG": "Parigi Charles de Gaulle", "BVA": "Parigi Beauvais",
+          "*PA": "Parigi (tutti gli aeroporti)", "*MI": "Milano (tutti gli aeroporti)", "*LO": "Londra (tutti gli aeroporti)",
+          "MXP": "Milano Malpensa", "LIN": "Milano Linate", "BGY": "Bergamo", "LGW": "Londra Gatwick",
+          "STN": "Londra Stansted", "LTN": "Londra Luton", "LHR": "Londra Heathrow", "NCE": "Nizza",
+          "MRS": "Marsiglia", "BCN": "Barcellona", "AMS": "Amsterdam", "BRU": "Bruxelles", "BSL": "Basilea",
+          "GVA": "Ginevra", "TXL": "Berlino", "BER": "Berlino", "LYS": "Lione"}
+WATCH_IT = {"ATTIVA": "rotta ATTIVA in vendita (andata e ritorno)", "PARZIALE": "rotta caricata in un solo senso",
+            "BOZZA_IN_FUNNEL": "in preparazione (compare sul sito ma senza voli in vendita)",
+            "NON_CARICATA": "non presente"}
+
+
+def _ap(c):
+    return APT_IT.get(c, c)
+
+
+def _rotta(rt):
+    rt = rt.split(" (")[0]
+    a, _, b = rt.partition("-")
+    return f"{_ap(a)} → {_ap(b)} ({a}-{b})"
+
+
+def _rotta_breve(rt):
+    rt = rt.split(" (")[0]
+    a, _, b = rt.partition("-")
+    return f"{_ap(a)} → {_ap(b)}"
+
+
+def _dt(iso):
+    try:
+        y, m, d = iso.split("-")
+        return f"{d}/{m}/{y}"
+    except Exception:
+        return iso
+
+
+def _parse_orari(v):
+    """'2027-04-30 -> 2027-10-29 | U2 4969 07:50 (Mer) · ...' -> (periodo, {giorno: {orari}}, {voli})."""
+    parte = (v or "").split(" | ", 1)
+    date = re.findall(r"\d{4}-\d{2}-\d{2}", parte[0])
+    periodo = (date[0], date[-1]) if date else None
+    per_giorno, voli = {}, set()
+    for m in re.finditer(r"(U2 \d+) (\d{2}:\d{2}) \(([^)]*)\)", parte[1] if len(parte) > 1 else ""):
+        voli.add(m.group(1))
+        for g in [x.strip() for x in m.group(3).split(",")]:
+            per_giorno.setdefault(g, set()).add(m.group(2))
+    return periodo, per_giorno, voli
+
+
+def _desc_orari(target, a, b):
+    pa, ga, va = _parse_orari(a)
+    pb, gb, vb = _parse_orari(b)
+    if not ga and not gb:
+        return (f"{_rotta_breve(target)}: {b[:40]}", f"{_rotta(target)}: prima «{a or 'niente'}», ora «{b}».")
+    voli = ", ".join(sorted(va | vb))
+    righe = []
+    if pa and pb and pa != pb:
+        righe.append(f"Periodo: dal {_dt(pa[0])} al {_dt(pa[1])} → dal {_dt(pb[0])} al {_dt(pb[1])}")
+    inv = []
+    for g in GG_IT:
+        x, y = ga.get(g, set()), gb.get(g, set())
+        if x == y:
+            if x:
+                inv.append(f"{GG_IT[g]} {', '.join(sorted(x))}")
+            continue
+        righe.append(f"{GG_IT[g].capitalize()}: prima {', '.join(sorted(x)) or 'nessun volo'} → ora {', '.join(sorted(y)) or 'nessun volo'}")
+    if inv:
+        righe.append("Non cambiano: " + "; ".join(inv))
+    if not ga:
+        titolo = f"{_rotta_breve(target)}: NUOVI VOLI"
+    elif not gb:
+        titolo = f"{_rotta_breve(target)}: VOLI TOLTI"
+    else:
+        titolo = f"{_rotta_breve(target)}: ORARI CAMBIATI"
+    testa = f"{_rotta(target)} · volo {voli}" + (f" · stagione dal {_dt((pb or pa)[0])} al {_dt((pb or pa)[1])}" if (pb or pa) else "")
+    return (titolo, testa + "\n" + "\n".join("      " + r for r in righe))
+
+
+def _parse_prog(v):
+    out = {}
+    for m in re.finditer(r"(Lun|Mar|Mer|Gio|Ven|Sab|Dom) (\d\d/\d\d)-(\d\d/\d\d) \((\d+)\)", v or ""):
+        out[m.group(1)] = (m.group(2), m.group(3), int(m.group(4)))
+    return out
+
+
+def _desc_prog(target, a, b):
+    rt = target.replace("(programma)", "").strip()
+    pa, pb = _parse_prog(a), _parse_prog(b)
+    righe = []
+    for g in GG_IT:
+        x, y = pa.get(g), pb.get(g)
+        if x == y:
+            continue
+        if x is None:
+            righe.append(f"NUOVO GIORNO: {GG_IT[g]} dal {y[0]} al {y[1]} ({y[2]} voli)")
+        elif y is None:
+            righe.append(f"GIORNO TOLTO: {GG_IT[g]} (c'era dal {x[0]} al {x[1]}, {x[2]} voli)")
+        else:
+            righe.append(f"{GG_IT[g].capitalize()}: dal {x[0]} al {x[1]} ({x[2]}) → dal {y[0]} al {y[1]} ({y[2]})")
+    if not righe:
+        return (f"{_rotta_breve(rt)}: programma cambiato", f"{_rotta(rt)} (programma): «{a}» → «{b}»")
+    return (f"{_rotta_breve(rt)}: programma cambiato",
+            f"{_rotta(rt)} · programma voli (anche non ancora in vendita)\n" + "\n".join("      " + r for r in righe))
+
+
+def _desc_u2(c):
+    _, tipo, target, a, b = c
+    if tipo == "U2_DAYS":
+        if target.endswith("(programma)"):
+            return _desc_prog(target, a, b)
+        return _desc_orari(target, a, b)
+    if tipo == "U2_ROUTE":
+        da, db = re.findall(r"\d{4}-\d{2}-\d{2}", a or ""), re.findall(r"\d{4}-\d{2}-\d{2}", b or "")
+        if len(da) >= 2 and len(db) >= 2:
+            return (f"{_rotta_breve(target)}: periodo cambiato",
+                    f"{_rotta(target)}: voli in vendita dal {_dt(da[0])} al {_dt(da[-1])} → dal {_dt(db[0])} al {_dt(db[-1])}")
+        return (f"{_rotta_breve(target)}: {b or 'rimossa'}", f"{_rotta(target)}: «{a or 'assente'}» → «{b or 'assente'}»")
+    if tipo == "U2_WATCH":
+        st = lambda v: WATCH_IT.get((v or "").split(" ")[0], v or "assente")
+        return (f"{_rotta_breve(target)}: {st(b)}", f"{_rotta(target)}: {st(a)} → {st(b)}")
+    if tipo == "U2_FUNNEL":
+        return ("collegamenti Salerno sul sito", f"Destinazioni da Salerno sul sito easyJet: «{a or 'nessuna'}» → «{b or 'nessuna'}»")
+    return (target, f"{tipo} {target}: {a} → {b}")
+
+
+def u2_mail(ts_str, changes):
+    righe = [_desc_u2(c) for c in changes]
+    testa = righe[0][0] + (f" (+{len(righe) - 1} altre)" if len(righe) > 1 else "")
+    subject = f"[ALERT EASYJET QSR] {testa} · {ts_str}"
+    parti = [f"easyJet su Salerno (QSR) · {len(changes)} variazioni rilevate il {ts_str}", ""]
+    parti += [f"  • {r[1]}\n" for r in righe]
+    parti += ["Come leggere: gli orari sono quelli programmati da easyJet per la stagione estate 2027;",
+              "«Non cambiano» = giorni con gli stessi orari di prima.", "", "Dettaglio tecnico:"]
+    parti += [f"  [{c[1]}] {c[2]}: {c[3]} -> {c[4]}" for c in changes]
+    return subject, "\n".join(parti)
+
+
 def send_gmail_alert(ts_str, changes):
     if not changes:
         log("[INFO] Nessuna variazione easyJet QSR: nessuna mail inviata.")
@@ -311,13 +452,8 @@ def send_gmail_alert(ts_str, changes):
         log("[WARN] GMAIL_APP_PASSWORD non impostata nei Secrets di GitHub.")
         return
 
-    subject = f"[ALERT EASYJET QSR] {len(changes)} variazioni rilevate - {ts_str}"
-    lines = [
-        f"Rilevate {len(changes)} variazioni easyJet su Salerno (QSR) alle {ts_str}:",
-        "",
-    ]
-    for _, tipo, target, old_v, new_v in changes:
-        lines.append(f"- [{tipo}] {target}: {old_v} -> {new_v}")
+    subject, body = u2_mail(ts_str, changes)
+    lines = [body]
 
     msg = MIMEMultipart()
     msg["From"] = ALERT_EMAIL
