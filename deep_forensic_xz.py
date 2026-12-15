@@ -390,6 +390,147 @@ def clean_changelog(ws):
         log(f"[Changelog] ripulito: {len(body) - len(out)} righe doppie tolte")
 
 
+import re
+
+
+# ---------------------------------------------------------------- testo della mail (in italiano chiaro)
+STATO_IT = {
+    "ATTIVO": "ATTIVO (aperto)", "ATTIVA": "ATTIVO", "BOZZA": "in BOZZA (non aperto)",
+    "INATTIVO": "in BOZZA (non aperto)", "INATTIVA": "non più attivo",
+    "RIMOSSO": "SPARITO dall'elenco", "ASSENTE": "non presente",
+}
+
+
+def _nome(code):
+    for r in NET_ROWS:
+        if r[0] == code:
+            return r[2]
+        if r[1] == code:
+            return r[3]
+    return code
+
+
+def _tratta(rt):
+    a, _, b = rt.partition("-")
+    return f"{_nome(a)} → {_nome(b)} ({a}-{b})"
+
+
+def _breve(rt):
+    a, _, b = rt.partition("-")
+    return f"{_nome(a)} → {_nome(b)}"
+
+
+def _data(iso):
+    try:
+        y, m, d = iso.split("-")
+        return f"{d}/{m}/{y}"
+    except Exception:
+        return iso
+
+
+def _stati(v):
+    out = {}
+    for part in (v or "").split("|"):
+        m = re.match(r"\s*(IN VENDITA|ESAURITO|CHIUSO): (\d+) gg \((\S+) → (\S+)\)", part)
+        if m:
+            out[m.group(1)] = (int(m.group(2)), m.group(3), m.group(4))
+    return out
+
+
+def _tot(st):
+    return sum(v[0] for v in st.values())
+
+
+def _estremi(st):
+    if not st:
+        return "", ""
+    return _data(min(v[1] for v in st.values())), _data(max(v[2] for v in st.values()))
+
+
+def _desc_voli(rt, a, b):
+    """(titolo breve, frase) per un cambio nei voli estivi di una tratta di Salerno."""
+    sa, sb = _stati(a), _stati(b)
+    ta, tb = _tot(sa), _tot(sb)
+    nome = _tratta(rt)
+    if not sa and not sb:
+        return (f"{_breve(rt)}: {b.lower()}", f"{nome}: prima «{a or 'niente'}», ora «{b}».")
+    if not sa:
+        da, a2 = _estremi(sb)
+        return (f"{_breve(rt)}: NUOVI VOLI ({tb} gg)",
+                f"NUOVI VOLI caricati su {nome}: {tb} giorni di voli, dal {da} al {a2}.")
+    if not sb:
+        da, a2 = _estremi(sa)
+        return (f"{_breve(rt)}: VOLI SPARITI",
+                f"VOLI TOLTI su {nome}: c'erano {ta} giorni di voli (dal {da} al {a2}), ora «{b.lower()}».")
+    ua, ub = _estremi(sa)[1], _estremi(sb)[1]
+    if tb < ta:
+        return (f"{_breve(rt)}: VOLI TOLTI ({ta}→{tb} gg)",
+                f"VOLI TOLTI su {nome}: giorni con voli da {ta} a {tb} ({tb - ta}). Ultimo giorno: {ua} → {ub}.")
+    if tb > ta:
+        return (f"{_breve(rt)}: voli aggiunti ({ta}→{tb} gg)",
+                f"Voli AGGIUNTI su {nome}: giorni con voli da {ta} a {tb} (+{tb - ta}). Ultimo giorno: {ua} → {ub}.")
+    diff = []
+    for st in ("IN VENDITA", "ESAURITO", "CHIUSO"):
+        x, y = sa.get(st, (0,))[0], sb.get(st, (0,))[0]
+        if x != y:
+            diff.append(f"{st.lower()}: {x} → {y} giorni")
+    return (f"{_breve(rt)}: stato voli cambiato",
+            f"{nome}: stesso numero di giorni ({tb}), cambia lo stato: " + "; ".join(diff) + ".")
+
+
+def _desc(c):
+    """(sezione, titolo breve, frase) per una variazione."""
+    _, amb, tipo, target, a, b = c
+    if tipo == "XZ_QSR":
+        t, f = _desc_voli(target, a, b)
+        return ("SALERNO (QSR)", t, f)
+    if tipo == "XZ_NET":
+        sez = "SALERNO (QSR)" if "QSR" in target else "RETE AEROITALIA (altre rotte)"
+        nome = _tratta(target)
+        if b == "ATTIVO":
+            return (sez, f"{_breve(target)}: NUOVA ROTTA APERTA", f"NUOVA ROTTA APERTA: {nome} era {STATO_IT.get(a, a)}, ora è ATTIVO.")
+        if a == "ATTIVO":
+            return (sez, f"{_breve(target)}: rotta CHIUSA", f"ROTTA CHIUSA: {nome} era ATTIVO, ora {STATO_IT.get(b, b)}.")
+        if a == "ASSENTE":
+            return (sez, f"{_breve(target)}: nuovo mercato", f"NUOVO MERCATO in elenco: {nome}, stato {STATO_IT.get(b, b)}.")
+        return (sez, f"{_breve(target)}: {b.lower()}", f"{nome}: {STATO_IT.get(a, a)} → {STATO_IT.get(b, b)}.")
+    if tipo in ("XZ_STA", "XZ_RADAR"):
+        if target.startswith("MKT "):
+            rt = target[4:]
+            sez = "SALERNO (QSR)" if "QSR" in rt else "RETE AEROITALIA (altre rotte)"
+            return (sez, f"{_breve(rt)}: mercato {STATO_IT.get(b, b).split(' ')[0].lower()}",
+                    f"Mercato {_tratta(rt)}: {STATO_IT.get(a, a)} → {STATO_IT.get(b, b)}.")
+        sez = "SALERNO (QSR)" if target == "QSR" else "SCALI (aeroporti)"
+        return (sez, f"scalo {target}: {STATO_IT.get(b, b)}",
+                f"Scalo {_nome(target)} ({target}): {STATO_IT.get(a, a)} → {STATO_IT.get(b, b)}.")
+    return ("ALTRO", f"{target}", f"{tipo} {target}: {a} → {b}")
+
+
+def build_mail(ts, changes, tag):
+    righe = [_desc(c) for c in changes]
+    ordine = ["SALERNO (QSR)", "RETE AEROITALIA (altre rotte)", "SCALI (aeroporti)", "ALTRO"]
+    testa = righe[0][1] if len(righe) == 1 else None
+    if testa is None:
+        qsr = [r for r in righe if r[0].startswith("SALERNO")]
+        testa = (qsr or righe)[0][1]
+        resto = len(righe) - 1
+        if resto:
+            testa += f" (+{resto} altre)"
+    subject = f"{tag} {testa} · {ts}"
+    parti = [f"Aeroitalia · {len(changes)} variazioni rilevate il {ts}", ""]
+    for sez in ordine:
+        ss = [r for r in righe if r[0] == sez]
+        if ss:
+            parti.append(sez)
+            parti += [f"  • {r[2]}" for r in ss]
+            parti.append("")
+    parti += ["Come leggere: «ATTIVO» = rotta aperta in prenotazione; «in BOZZA» = rotta inserita nel sistema ma non ancora aperta;",
+              "i «giorni di voli» sono i giorni della stagione estiva 2027 (28/03–30/10) in cui il sistema mostra un volo.", "",
+              "Dettaglio tecnico:"]
+    parti += [f"  [{c[2]}] {c[3]}: {c[4]} -> {c[5]}" for c in changes]
+    return subject, "\n".join(parti)
+
+
 def send_mail(ts, changes):
     pw = os.environ.get("GMAIL_APP_PASSWORD", "").strip()
     if not changes or not pw:
@@ -412,8 +553,7 @@ def send_mail(ts, changes):
            else "[!!! NUOVO MERCATO SU SALERNO !!!]" if qsr_new
            else "[!!! NUOVA ROTTA AEROITALIA !!!]" if new_route
            else "[!!! ATTIVAZIONE AEROITALIA !!!]" if activation else "[ALERT AEROITALIA]")
-    subject = f"{tag} {len(changes)} variazioni - {ts}"
-    text = f"Variazioni Aeroitalia rilevate alle {ts}:\n\n" + "\n".join(f"- [{c[2]}] {c[3]}: {c[4]} -> {c[5]}" for c in changes)
+    subject, text = build_mail(ts, changes, tag)
     msg = MIMEText(text, "plain", "utf-8")
     msg["From"] = msg["To"] = ALERT_EMAIL
     msg["Subject"] = subject
