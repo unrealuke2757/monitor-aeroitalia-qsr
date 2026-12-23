@@ -157,6 +157,27 @@ def fetch_checkin_qsr_status(sess):
     return "NON_ABILITATO", []
 
 
+CHECKIN_IT = {
+    "ABILITATO / PRESENTE": "check-in online ATTIVO per Salerno",
+    "NON_ABILITATO": "check-in online NON attivo per Salerno",
+    "ENDPOINT_NON_ESPOSTO": "non verificabile: il sito Aeroitalia non pubblica questa informazione",
+    "ASSENTE": "nessuna lettura precedente",
+}
+
+
+def checkin_mail(ts_str, changes):
+    stato = next((c for c in changes if c[2] == "QSR"), None)
+    if stato:
+        a, b = (CHECKIN_IT.get(v, v) for v in stato[3:5])
+        testa, righe = b, [f"Prima: {a}", f"Ora: {b}"]
+    else:
+        testa = "dettagli aggiornati"
+        righe = ["Lo stato del check-in non cambia: sono cambiati solo i dati interni di Aeroitalia su Salerno."]
+    corpo = ["Check-in Aeroitalia da Salerno", f"Controllo del {ts_str}", ""] + [f"  • {r}" for r in righe]
+    corpo += ["", "Dettaglio tecnico:"] + [f"  [{c[1]}] {c[2]}: {c[3]} -> {c[4]}" for c in changes]
+    return f"[ALERT CHECK-IN XZ QSR] {testa} · {ts_str}", "\n".join(corpo)
+
+
 def send_gmail_alert(ts_str, changes):
     if not changes:
         log("[INFO] Nessuna variazione check-in XZ QSR: nessuna mail inviata.")
@@ -167,19 +188,13 @@ def send_gmail_alert(ts_str, changes):
         log("[WARN] GMAIL_APP_PASSWORD non impostata.")
         return
 
-    subject = f"[ALERT CHECK-IN XZ QSR] {len(changes)} variazioni rilevate - {ts_str}"
-    lines = [
-        f"Rilevate {len(changes)} variazioni Check-in Aeroitalia su Salerno (QSR) alle {ts_str}:",
-        "",
-    ]
-    for _, tipo, target, old_v, new_v in changes:
-        lines.append(f"- [{tipo}] {target}: {old_v} -> {new_v}")
+    subject, body = checkin_mail(ts_str, changes)
 
     msg = MIMEMultipart()
     msg["From"] = ALERT_EMAIL
     msg["To"] = ALERT_EMAIL
     msg["Subject"] = subject
-    msg.attach(MIMEText("\n".join(lines), "plain", "utf-8"))
+    msg.attach(MIMEText(body, "plain", "utf-8"))
 
     try:
         with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:

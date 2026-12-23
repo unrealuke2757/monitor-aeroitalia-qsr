@@ -478,6 +478,34 @@ def _desc_voli(rt, a, b):
             f"{nome}: stesso numero di giorni ({tb}), cambia lo stato: " + "; ".join(diff) + ".")
 
 
+def _desc_scalo(c):
+    """Scalo acceso/spento in anagrafica (XZ_STA): NON vuol dire che ci siano voli, quindi si dice
+    subito quali rotte sono collegate e se sono aperte."""
+    _, _, _, cod, a, b = c
+    m = re.search(r"\((.+)\)", b) or re.search(r"\((.+)\)", a)
+    nome = f"{m.group(1) if m else _nome(cod)} ({cod})"
+    if a.startswith("ATTIVA") and b.startswith("ATTIVA"):
+        return (f"{cod}: cambiato solo il nome dello scalo", f"{nome}: Aeroitalia ha cambiato solo il nome dello scalo, prima «{a[8:-1]}».")
+    if not b.startswith("ATTIVA"):
+        return (f"scalo {cod} SPENTO", f"{nome}: aeroporto SPENTO nel sistema Aeroitalia. Prima era acceso.")
+    aperte, spente = {}, {}
+    for o, d, no, nd, st in NET_ROWS:
+        if cod in (o, d):
+            x, n = (d, nd) if o == cod else (o, no)
+            (aperte if st == "ATTIVO" else spente)[x] = f"{n or x} ({x})"
+    for x in aperte:
+        spente.pop(x, None)
+    f = f"{nome}: aeroporto ACCESO nel sistema Aeroitalia. Prima non lo era."
+    if aperte:
+        f += f"\n      Rotte aperte: {', '.join(sorted(aperte.values()))}"
+    if spente:
+        f += f"\n      Rotte preparate ma ancora chiuse: {', '.join(sorted(spente.values()))}"
+    if not aperte:
+        f += ("\n      Nessuna rotta aperta: per ora non c'è niente da prenotare." if spente else
+              "\n      Nessuna rotta collegata: per ora c'è solo la scheda dell'aeroporto, niente da prenotare.")
+    return (f"scalo {cod} acceso, " + ("rotte aperte" if aperte else "nessuna rotta aperta"), f)
+
+
 def _desc(c):
     """(sezione, titolo breve, frase) per una variazione."""
     _, amb, tipo, target, a, b = c
@@ -501,6 +529,12 @@ def _desc(c):
             return (sez, f"{_breve(rt)}: mercato {STATO_IT.get(b, b).split(' ')[0].lower()}",
                     f"Mercato {_tratta(rt)}: {STATO_IT.get(a, a)} → {STATO_IT.get(b, b)}.")
         sez = "SALERNO (QSR)" if target == "QSR" else "SCALI (aeroporti)"
+        if tipo == "XZ_STA":
+            return (sez, *_desc_scalo(c))
+        if b == "ATTIVA":
+            return (sez, f"scalo {target}: prima rotta aperta", f"Scalo {_nome(target)} ({target}): ora ha almeno una rotta aperta, prima nessuna.")
+        if a == "ATTIVA":
+            return (sez, f"scalo {target}: nessuna rotta aperta", f"Scalo {_nome(target)} ({target}): non ha più rotte aperte.")
         return (sez, f"scalo {target}: {STATO_IT.get(b, b)}",
                 f"Scalo {_nome(target)} ({target}): {STATO_IT.get(a, a)} → {STATO_IT.get(b, b)}.")
     return ("ALTRO", f"{target}", f"{tipo} {target}: {a} → {b}")
@@ -515,7 +549,7 @@ def build_mail(ts, changes, tag):
         testa = (qsr or righe)[0][1]
         resto = len(righe) - 1
         if resto:
-            testa += f" (+{resto} altre)"
+            testa += f" (+{resto} {'altra' if resto == 1 else 'altre'})"
     subject = f"{tag} {testa} · {ts}"
     parti = [f"Aeroitalia · {len(changes)} variazioni rilevate il {ts}", ""]
     for sez in ordine:
@@ -524,7 +558,8 @@ def build_mail(ts, changes, tag):
             parti.append(sez)
             parti += [f"  • {r[2]}" for r in ss]
             parti.append("")
-    parti += ["Come leggere: «ATTIVO» = rotta aperta in prenotazione; «in BOZZA» = rotta inserita nel sistema ma non ancora aperta;",
+    parti += ["Come leggere: SCALO acceso = Aeroitalia ha attivato la scheda di quell'aeroporto, non vuol dire che ci siano voli;",
+              "ROTTA «ATTIVO» = aperta in prenotazione; «in BOZZA» = inserita nel sistema ma non aperta;",
               "i «giorni di voli» sono i giorni della stagione estiva 2027 (28/03–30/10) in cui il sistema mostra un volo.", "",
               "Dettaglio tecnico:"]
     parti += [f"  [{c[2]}] {c[3]}: {c[4]} -> {c[5]}" for c in changes]

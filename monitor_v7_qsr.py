@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import smtplib
 import sys
 import time
@@ -155,6 +156,9 @@ def sanity_check_cdn(sess):
         raise RuntimeError("Sanity check: GOA-NAP senza voli leggibili, formato del file cambiato?")
 
 
+UNREAD = set()   # tratte non lette in questo giro (errore di rete o del server)
+
+
 def scan_qsr_cdn_schedules():
     """Sonda in parallelo tutti i file {O}-{D}_schedule.json per QSR (andata e ritorno)."""
     pairs = []
@@ -174,8 +178,10 @@ def scan_qsr_cdn_schedules():
             r = sess.get(url, timeout=12)
             if r.status_code == 200:
                 return (f"{o}-{d}", parse_schedule(r.json(), f"{o}-{d}"))
+            if r.status_code == 429 or r.status_code >= 500:
+                UNREAD.add(f"{o}-{d}")
         except Exception:
-            pass
+            UNREAD.add(f"{o}-{d}")
         return None
 
     found = {}
@@ -196,6 +202,106 @@ def scan_qsr_cdn_schedules():
     return found
 
 
+# ---------------------------------------------------------------- testo della mail (in italiano chiaro)
+APT_IT = {"QSR": "Salerno", "VRN": "Verona", "VCE": "Venezia", "OLB": "Olbia", "CAG": "Cagliari", "AHO": "Alghero",
+          "CTA": "Catania", "PMO": "Palermo", "GOA": "Genova", "TRN": "Torino", "FLR": "Firenze", "BLQ": "Bologna",
+          "BRI": "Bari", "BDS": "Brindisi", "NAP": "Napoli", "FCO": "Roma Fiumicino", "BGY": "Bergamo",
+          "MXP": "Milano Malpensa", "LIN": "Milano Linate", "AOI": "Ancona", "LMP": "Lampedusa", "PNL": "Pantelleria",
+          "NTE": "Nantes", "BOD": "Bordeaux", "TLS": "Tolosa", "MRS": "Marsiglia", "LYS": "Lione", "SXB": "Strasburgo",
+          "LIL": "Lilla", "NCE": "Nizza", "LDE": "Lourdes", "BIO": "Bilbao", "OVD": "Asturie", "BCN": "Barcellona",
+          "MAD": "Madrid", "VLC": "Valencia", "PMI": "Palma di Maiorca", "ATH": "Atene", "JMK": "Mykonos",
+          "JTR": "Santorini", "CFU": "Corfù"}
+GG_IT = {"Lun": "lunedì", "Mar": "martedì", "Mer": "mercoledì", "Gio": "giovedì",
+         "Ven": "venerdì", "Sab": "sabato", "Dom": "domenica"}
+
+
+def _ap(c):
+    return APT_IT.get(c, c)
+
+
+def _dt(iso):
+    y, m, d = iso.split("-")
+    return f"{d}/{m}/{y}"
+
+
+def _coppie(changes_rt):
+    """Unisce andata e ritorno quando cambiano allo stesso modo: [(nome, [tratte], prima, dopo)]."""
+    out, fatte = [], set()
+    for rt, (a, b) in changes_rt.items():
+        if rt in fatte:
+            continue
+        o, _, d = rt.partition("-")
+        inv = f"{d}-{o}"
+        if changes_rt.get(inv) == (a, b):
+            altro = d if o == "QSR" else o
+            out.append((f"Salerno ⇄ {_ap(altro)} (andata e ritorno)", [f"QSR-{altro}", f"{altro}-QSR"], a, b))
+            fatte.update((rt, inv))
+        else:
+            out.append((f"{_ap(o)} → {_ap(d)}", [rt], a, b))
+            fatte.add(rt)
+    return out
+
+
+def _v7_stato(v):
+    """Riassunto scritto da describe() -> dict; None se non ci sono voli estivi."""
+    m = re.match(r"APERTO S27: (\d+) voli, (\S+) -> (\S+) \| giorni: ([^|]*) \| (.*)", v or "")
+    if not m:
+        return None
+    return {"n": int(m.group(1)), "da": m.group(2), "al": m.group(3),
+            "giorni": ", ".join(GG_IT.get(g.strip(), g.strip()) for g in m.group(4).split(",")),
+            "voli": m.group(5).strip()}
+
+
+def _v7_desc(nome, rts, a, b):
+    sa, sb = _v7_stato(a), _v7_stato(b)
+    corto = nome.replace(" (andata e ritorno)", "")
+    righe = []
+    if sb and not sa:
+        t = "NUOVA ROTTA IN VENDITA" if a == "ASSENTE" else "VOLI MESSI IN VENDITA"
+        f = t if a == "ASSENTE" else "la rotta c'era ma senza voli estivi; ora sono IN VENDITA"
+        righe = [f"{sb['n']} voli, dal {_dt(sb['da'])} al {_dt(sb['al'])}", f"Giorni: {sb['giorni']}",
+                 f"Volo e orario: {sb['voli']}"]
+    elif sa and sb:
+        diff = sb["n"] - sa["n"]
+        if diff < 0:
+            t, f = f"VOLI TOLTI ({sa['n']}→{sb['n']})", f"VOLI TOLTI: {-diff} in meno (da {sa['n']} a {sb['n']})"
+        elif diff > 0:
+            t, f = f"voli aggiunti ({sa['n']}→{sb['n']})", f"voli AGGIUNTI: {diff} in più (da {sa['n']} a {sb['n']})"
+        else:
+            t, f = "orari o date cambiati", f"stesso numero di voli ({sb['n']}), cambiano orari o date"
+        for k, et in (("da", "Primo volo"), ("al", "Ultimo volo"), ("giorni", "Giorni"), ("voli", "Volo e orario")):
+            fmt = _dt if k in ("da", "al") else str
+            if sa[k] != sb[k]:
+                righe.append(f"{et}: prima {fmt(sa[k])}, ora {fmt(sb[k])}")
+    elif sa:
+        t = "VOLI SPARITI"
+        f = "VOLI SPARITI: non ci sono più voli estivi in vendita"
+        righe = [f"Prima c'erano {sa['n']} voli, dal {_dt(sa['da'])} al {_dt(sa['al'])} ({sa['giorni']})"]
+    elif b == "RIMOSSO":
+        t, f = "rotta tolta", "rotta tolta dagli orari Volotea (non aveva voli estivi in vendita)"
+    elif a == "ASSENTE":
+        t, f = "rotta inserita, niente voli", "rotta comparsa negli orari Volotea, ma ancora SENZA voli estivi in vendita"
+    else:
+        t, f = "nessun volo estivo", "ancora nessun volo estivo in vendita; è cambiato solo l'archivio dei voli passati"
+    return f"{corto}: {t}", f"{nome}: {f}." + "".join(f"\n      {r}" for r in righe)
+
+
+def v7_mail(ts_str, changes):
+    rotte = {c[2]: (c[3], c[4]) for c in changes if c[2] != "STATO_GENERALE"}
+    righe = [_v7_desc(*x) for x in _coppie(rotte)]
+    if not righe:
+        vuoto = changes[0][4] != "RIMOSSO"
+        righe = [("nessuna rotta su Salerno" if vuoto else "Salerno di nuovo negli orari",
+                  "Volotea non ha più nessuna rotta su Salerno." if vuoto else "Volotea ha di nuovo rotte su Salerno.")]
+    altre = len(righe) - 1
+    testa = righe[0][0] + (f" (+{altre} {'altra' if altre == 1 else 'altre'})" if altre else "")
+    corpo = ["Volotea su Salerno · estate 2027", f"Controllo del {_dt(ts_str[:10])} alle {ts_str[11:]}", ""]
+    corpo += [f"  • {r[1]}\n" for r in righe]
+    corpo += ["Come leggere: si contano i voli pubblicati da Volotea tra il 28/03 e il 30/10/2027.", "", "Dettaglio tecnico:"]
+    corpo += [f"  [{c[1]}] {c[2]}: {c[3]} -> {c[4]}" for c in changes]
+    return f"[ALERT VOLOTEA QSR] {testa} · {ts_str}", "\n".join(corpo)
+
+
 def send_gmail_alert(ts_str, changes):
     if not changes:
         log("[INFO] Nessuna variazione Volotea QSR: nessuna mail inviata.")
@@ -206,19 +312,13 @@ def send_gmail_alert(ts_str, changes):
         log("[WARN] GMAIL_APP_PASSWORD non impostata nei Secrets di GitHub.")
         return
 
-    subject = f"[ALERT VOLOTEA QSR] {len(changes)} variazioni rilevate - {ts_str}"
-    lines = [
-        f"Rilevate {len(changes)} variazioni Volotea su Salerno (QSR) alle {ts_str}:",
-        "",
-    ]
-    for _, tipo, target, old_v, new_v in changes:
-        lines.append(f"- [{tipo}] {target}: {old_v} -> {new_v}")
+    subject, body = v7_mail(ts_str, changes)
 
     msg = MIMEMultipart()
     msg["From"] = ALERT_EMAIL
     msg["To"] = ALERT_EMAIL
     msg["Subject"] = subject
-    msg.attach(MIMEText("\n".join(lines), "plain", "utf-8"))
+    msg.attach(MIMEText(body, "plain", "utf-8"))
 
     try:
         with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:
@@ -249,6 +349,13 @@ def update_sheets_and_diff(spreadsheet, ts_str, found_qsr):
 
     prev_rows = ws_snap.get_all_values()
     prev_kv = {r[0]: r[1] for r in prev_rows[1:] if len(r) >= 2 and r[0]}
+
+    # tratta non letta per un errore: resta il valore di prima, così non parte un falso "voli spariti"
+    for rt in UNREAD:
+        k = f"V7_QSR|{rt}"
+        if k in prev_kv:
+            current_kv[k] = prev_kv[k]
+            current_kv.pop("V7_QSR|STATO_GENERALE", None)
 
     # al primo giro col formato nuovo (date lette davvero) non si segnala nulla: cambierebbero tutte le righe
     current_kv["V7_META|formato"] = "v2"
