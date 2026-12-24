@@ -1,10 +1,12 @@
 import os
 import sys
 import json
+import smtplib
 import traceback
 import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, date, timedelta
+from email.mime.text import MIMEText
 from zoneinfo import ZoneInfo
 import gspread
 from google.oauth2.service_account import Credentials
@@ -32,6 +34,9 @@ ROUTES = [
 WINTER_END = date(2027, 3, 27)
 SHEET_NAME = "Monitoraggio_Aeroitalia_QSR"
 ROME_TZ = ZoneInfo("Europe/Rome")
+ALERT_EMAIL = "unrealuke2757@gmail.com"
+TOLTI_TAB = "Voli_Tolti_XZ"
+FULL_TAB = "Stato_Giro_Winter"
 
 
 def log(msg):
@@ -563,6 +568,79 @@ def write_dashboard_tab(spreadsheet, ws, db, ts_str):
     })
 
 
+GG = ["lun", "mar", "mer", "gio", "ven", "sab", "dom"]
+CITTA = {"QSR": "Salerno", "LIN": "Milano Linate", "MXP": "Milano Malpensa",
+         "GOA": "Genova", "TRS": "Trieste", "TRN": "Torino"}
+
+
+def tratta(route):
+    o, _, d = route.partition("-")
+    return f"{CITTA.get(o, o)} → {CITTA.get(d, d)}"
+
+
+def find_removed(db, letti, fetched, today_str, recheck):
+    """Voli futuri che erano nel foglio e che il sito non mostra più.
+    Conta solo i giorni letti bene; ogni sospetto viene riletto una seconda volta."""
+    visti = {(f["fdate"], f["route"], f["flight_number"]) for f in fetched}
+    sospetti = [k for k in db
+                if k[0] > today_str and (k[1], k[0]) in letti and k not in visti]
+    riletti = {}
+    tolti = []
+    for k in sorted(sospetti):
+        g = (k[1], k[0])
+        if g not in riletti:
+            riletti[g] = recheck(*g)   # None = non letto
+        if riletti[g] is not None and k[2] not in riletti[g]:
+            tolti.append(k)
+    return tolti
+
+
+def removed_mail(ts_str, voli):
+    """Oggetto e testo della mail: una riga per tratta e volo, con le date tolte."""
+    per_citta, gruppi = {}, {}
+    for f in voli:
+        altro = [x for x in f["route"].split("-") if x != "QSR"][0]
+        per_citta[altro] = per_citta.get(altro, 0) + 1
+        gruppi.setdefault((altro, f["route"], f["flight_number"], f["std"]), []).append(f)
+    elenco = ", ".join(f"{CITTA.get(c, c)} {n}" for c, n in sorted(per_citta.items(), key=lambda x: -x[1]))
+    subject = f"[!!! SALERNO: {len(voli)} VOLI TOLTI !!!] Aeroitalia: {elenco} · {ts_str}"
+    righe = [f"Aeroitalia ha tolto {len(voli)} voli su Salerno ({elenco}).",
+             f"Posti già venduti su questi voli: {sum(f['sold_oggi'] for f in voli)}.", ""]
+    prec = None
+    for (altro, route, num, std), ff in sorted(gruppi.items()):
+        if altro != prec:
+            righe += ([""] if prec else []) + [CITTA.get(altro, altro).upper()]
+            prec = altro
+        date_ = []
+        for f in sorted(ff, key=lambda x: x["fdate"]):
+            d = date.fromisoformat(f["fdate"])
+            date_.append(f"{GG[d.weekday()]} {d:%d/%m} ({f['sold_oggi']} venduti)")
+        righe.append(f"  • {tratta(route)}, {num} delle {std}: " + ", ".join(date_))
+    righe += ["", "Ogni volo è stato cercato due volte sul sito Aeroitalia prima di questo avviso.",
+              f"L'elenco resta nella scheda {TOLTI_TAB} del foglio."]
+    return subject, "\n".join(righe)
+
+
+def send_mail(subject, text):
+    pw = os.environ.get("GMAIL_APP_PASSWORD", "").strip()
+    if not pw:
+        log("[MAIL] GMAIL_APP_PASSWORD mancante: avviso non inviato")
+        return False
+    msg = MIMEText(text, "plain", "utf-8")
+    msg["From"] = msg["To"] = ALERT_EMAIL
+    msg["Subject"] = subject
+    try:
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=20) as s:
+            s.starttls()
+            s.login(ALERT_EMAIL, pw)
+            s.send_message(msg)
+        log("[MAIL] avviso inviato")
+        return True
+    except Exception as e:
+        log(f"[MAIL] non inviata: {e}")
+        return False
+
+
 def main():
     log("[START] Avvio script monitoraggio QSR...")
     now_rome = datetime.now(ROME_TZ)
@@ -573,19 +651,6 @@ def main():
     mode = os.environ.get("MODE", "").strip().lower()
     is_manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
 
-    if mode == "checkin_only":
-        do_full_winter = False
-        total_days = 2  # oggi e domani (copre tutta la finestra check-in 48h)
-        run_label = "SOLO CHECK-IN (OGGI+DOMANI)"
-    else:
-        do_full_winter = is_manual or (
-            now_rome.hour == 8 and now_rome.minute < 15
-        )
-        total_days = (WINTER_END - today).days + 1 if do_full_winter else 3
-        run_label = (
-            "WINTER COMPLETA" if do_full_winter else "CHECK-IN PERIODICO"
-        )
-
     creds_json = json.loads(os.environ["GOOGLE_CREDENTIALS_JSON"])
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
@@ -593,6 +658,24 @@ def main():
     ]
     creds = Credentials.from_service_account_info(creds_json, scopes=scopes)
     spreadsheet = gspread.authorize(creds).open(SHEET_NAME)
+
+    ws_full = get_or_create_tab(spreadsheet, FULL_TAB, cols=2)
+    last_full = str(ws_full.acell("B1").value or "")[:10]
+
+    if mode == "checkin_only":
+        do_full_winter = False
+        total_days = 2  # oggi e domani (copre tutta la finestra check-in 48h)
+        run_label = "SOLO CHECK-IN (OGGI+DOMANI)"
+    else:
+        # Prima il giro completo partiva solo tra le 8:00 e le 8:14: se GitHub avviava in ritardo saltava
+        # tutto il giorno. Ora parte al primo avvio utile dopo le 8, una volta al giorno.
+        do_full_winter = is_manual or (
+            now_rome.hour >= 8 and last_full != today_str
+        )
+        total_days = (WINTER_END - today).days + 1 if do_full_winter else 3
+        run_label = (
+            "WINTER COMPLETA" if do_full_winter else "CHECK-IN PERIODICO"
+        )
 
     ws_winter = get_or_create_tab(spreadsheet, "Winter_Voli", cols=16)
     ws_dash = get_or_create_tab(spreadsheet, "Dashboard_Totali", cols=12)
@@ -609,6 +692,7 @@ def main():
     log(f"Avvio rilevazione ({run_label}): {len(tasks)} chiamate...")
 
     fetched = []
+    letti = set()   # (rotta, giorno) letti senza errori
     with ThreadPoolExecutor(max_workers=4) as ex:
         futures = {
             ex.submit(search_availability, token, o, d, dt): (f"{o}-{d}", dt)
@@ -618,6 +702,7 @@ def main():
             route, fdate = futures[fut]
             avail = fut.result()
             if avail:
+                letti.add((route, fdate))
                 fetched.extend(extract_flights(avail, route, fdate))
 
     log(f"[OK] Estratti {len(fetched)} voli dalle availability.")
@@ -672,7 +757,37 @@ def main():
             "last_update": ts_str,
         }
 
+    tolti = []
+    if fetched and len(letti) >= len(tasks) * 0.9:
+        token2 = get_dotrez_token()
+
+        def recheck(route, fdate):
+            av = search_availability(token2, *route.split("-"), fdate)
+            if not av:
+                return None
+            return {f["flight_number"] for f in extract_flights(av, route, fdate)}
+
+        chiavi = find_removed(db, letti, fetched, today_str, recheck)
+        tolti = [db[k] for k in chiavi]
+        if tolti:
+            log(f"[VOLI TOLTI] {len(tolti)}: " + ", ".join(f"{f['route']} {f['fdate']} {f['flight_number']}" for f in tolti))
+            ws_tolti = get_or_create_tab(spreadsheet, TOLTI_TAB, cols=7)
+            righe = [[ts_str, f["fdate"], f["std"], f["route"], f["flight_number"],
+                      f["sold_oggi"], f["last_update"]] for f in tolti]
+            if not ws_tolti.acell("A1").value:
+                righe.insert(0, ["Tolto_Rilevato", "Data_Volo", "STD", "Rotta", "Volo",
+                                 "Venduti", "Ultima_Volta_Visto"])
+            ws_tolti.append_rows(righe, value_input_option="USER_ENTERED")
+            # se la mail non parte i voli restano in Winter_Voli e l'avviso si ripete al giro dopo
+            if send_mail(*removed_mail(ts_str, tolti)):
+                for k in chiavi:
+                    del db[k]
+    elif fetched:
+        log(f"[WARN] letti solo {len(letti)}/{len(tasks)} giorni: controllo voli tolti saltato")
+
     if fetched:
+        if do_full_winter and len(letti) >= len(tasks) * 0.9:
+            ws_full.update(values=[["Ultimo giro completo", ts_str]], range_name="A1:B1", value_input_option="RAW")
         write_winter_tab(spreadsheet, ws_winter, db)
         write_dashboard_tab(spreadsheet, ws_dash, db, ts_str)
         log(
