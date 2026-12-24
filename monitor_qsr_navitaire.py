@@ -95,7 +95,7 @@ def get_dotrez_token():
     raise RuntimeError("Nessun token DotRez valido ottenuto.")
 
 
-def search_availability(token, origin, dest, flight_date):
+def search_availability(token, origin, dest, flight_date, anche_esauriti=False):
     url = f"{BASE_DOTREZ}/nsk/v4/availability/search/simple"
     payload = {
         "origin": origin,
@@ -105,6 +105,9 @@ def search_availability(token, origin, dest, flight_date):
         "codes": {"currencyCode": "EUR"},
         "taxesAndFees": 2,
     }
+    if anche_esauriti:
+        # la ricerca normale nasconde i voli pieni: con questo filtro si vedono anche quelli
+        payload["filters"] = {"maxConnections": 4, "type": "All", "exclusionType": "Default"}
     try:
         r = requests.post(
             url,
@@ -766,7 +769,8 @@ def main():
         token2 = get_dotrez_token()
 
         def recheck(route, fdate):
-            av = search_availability(token2, *route.split("-"), fdate)
+            # un volo esaurito sparisce dalla ricerca normale ma NON è stato tolto
+            av = search_availability(token2, *route.split("-"), fdate, anche_esauriti=True)
             if not av:
                 return None
             return {f["flight_number"] for f in extract_flights(av, route, fdate)}
