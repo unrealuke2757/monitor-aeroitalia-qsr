@@ -114,6 +114,10 @@ def search_availability(token, origin, dest, flight_date):
         )
         if r.status_code == 200:
             return r.json()
+        if r.status_code == 400 and "InvalidMarket" in (r.text or ""):
+            # rotta non più esistente in Aeroitalia (es. Linate): è una risposta valida, cioè nessun volo.
+            # Se la si contasse come errore, bloccherebbe il controllo dei voli tolti su tutte le rotte.
+            return {"mercato_inesistente": True}
     except Exception:
         pass
     return None
