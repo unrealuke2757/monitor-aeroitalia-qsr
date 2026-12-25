@@ -13,7 +13,7 @@ concurrency:
 jobs:
   deep-forensic-xz:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -32,3 +32,11 @@ jobs:
           GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
         run: python -u deep_forensic_xz.py
+
+      # voli caricati nel sistema ma non ancora in vendita, su tutta la rete: parte anche se il passo sopra fallisce
+      - name: Run voli_caricati_xz.py
+        if: ${{ !cancelled() }}
+        env:
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+        run: python -u voli_caricati_xz.py
