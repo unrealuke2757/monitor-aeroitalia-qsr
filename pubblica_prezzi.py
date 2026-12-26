@@ -22,7 +22,7 @@ def voli_da_righe(compagnia, righe):
     """Righe: Rotta, Data, Giorno, Ora, Valuta|Volo, Prezzo_oggi, Prezzo_iniziale, Diff, Ultimo_cambio, Storico, Primo."""
     out = []
     for r in righe[1:]:
-        if len(r) < 11 or not r[0] or not r[1]:
+        if len(r) < 11 or not r[0] or not r[1] or "WSW" in r[0]:  # WSW = "Varsavia, tutti gli scali": doppione di WMI
             continue
         valuta = r[4] if compagnia == "WizzAir" else "EUR"
         out.append({"c": compagnia, "rt": r[0], "d": r[1], "t": r[3], "v": valuta or "EUR",
