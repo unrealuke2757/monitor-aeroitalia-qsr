@@ -32,6 +32,9 @@ ROUTES = [
     ("TRN", "QSR"),
 ]
 WINTER_END = date(2027, 3, 27)
+# il giro completo (una volta al giorno) arriva fino alla fine dell'estate 2027: venduto e check-in anche dei voli estivi.
+# Le righe estive stanno nella stessa scheda (il sito legge quella); Dashboard_Totali resta solo inverno.
+SUMMER_END = date(2027, 10, 30)
 SHEET_NAME = "Monitoraggio_Aeroitalia_QSR"
 ROME_TZ = ZoneInfo("Europe/Rome")
 ALERT_EMAIL = "unrealuke2757@gmail.com"
@@ -497,7 +500,7 @@ def write_winter_tab(spreadsheet, ws, db):
 
 
 def write_dashboard_tab(spreadsheet, ws, db, ts_str):
-    all_fl = list(db.values())
+    all_fl = [f for f in db.values() if f["fdate"] <= WINTER_END.isoformat()]
     cols_header = [
         "Categoria",
         "Voli",
@@ -679,9 +682,9 @@ def main():
         do_full_winter = is_manual or (
             now_rome.hour >= 8 and last_full != today_str
         )
-        total_days = (WINTER_END - today).days + 1 if do_full_winter else 3
+        total_days = (SUMMER_END - today).days + 1 if do_full_winter else 3
         run_label = (
-            "WINTER COMPLETA" if do_full_winter else "CHECK-IN PERIODICO"
+            "INVERNO + ESTATE" if do_full_winter else "CHECK-IN PERIODICO"
         )
 
     ws_winter = get_or_create_tab(spreadsheet, "Winter_Voli", cols=16)

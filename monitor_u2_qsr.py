@@ -136,6 +136,11 @@ GIORNI = ["Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"]
 DAILY_URL = "https://www.easyjet.com/api/routepricing/v3/searchfares/GetLowestDailyFares"
 
 
+# tariffa più bassa volo per volo, raccolta dalla stessa risposta usata per gli orari (nessuna richiesta in più)
+PER_FLIGHT = []
+PRICES_TAB = "EasyJet_Prezzi_QSR"
+
+
 def fetch_daily(qsr_routes):
     """Voli in vendita giorno per giorno (lo stesso dato del calendario prezzi del sito): da qui si vedono
     i giorni della settimana operati, quindi anche una frequenza in più (es. il sabato) appena va in vendita.
@@ -160,6 +165,10 @@ def fetch_daily(qsr_routes):
             out[rt] = "NESSUN VOLO IN VENDITA"
         else:
             fl.sort(key=lambda x: x["departureDateTime"])
+            for x in fl:
+                amt = x.get("outboundPrice") or x.get("returnPrice")
+                PER_FLIGHT.append({"rt": rt, "date": x["departureDateTime"][:10], "time": x["departureDateTime"][11:16],
+                                   "num": f"U2 {x.get('flightNumber', '')}", "amt": amt if isinstance(amt, (int, float)) else None})
             combos = {}
             for x in fl:
                 dt = datetime.fromisoformat(x["departureDateTime"][:19])
@@ -576,6 +585,50 @@ def update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, funnel_links, daily=
     return changes
 
 
+def update_price_tab(spreadsheet, ts_str):
+    """Registro prezzi volo per volo. easyJet non pubblica i posti venduti: un volo che sale di prezzo
+    molto prima della partenza si sta riempiendo. È un indicatore, non un conteggio.
+    Le righe dei voli non letti in questo giro restano com'erano."""
+    if spreadsheet is None or not PER_FLIGHT:
+        return
+    try:
+        ws = spreadsheet.worksheet(PRICES_TAB)
+    except gspread.WorksheetNotFound:
+        ws = spreadsheet.add_worksheet(title=PRICES_TAB, rows=1000, cols=11)
+    header = ["Rotta", "Data", "Giorno", "Ora", "Volo", "Prezzo_oggi", "Prezzo_iniziale",
+              "Diff_da_inizio_%", "Ultimo_cambio", "Storico (data: prezzo)", "Primo_rilevamento"]
+    old = {(r[0], r[1], r[4]): r for r in ws.get_all_values()[1:] if len(r) >= 11 and r[0]}
+    day = ts_str[:10]
+    new = dict(old)
+    for f in PER_FLIGHT:
+        k = (f["rt"], f["date"], f["num"])
+        txt = f"{f['amt']:.2f}" if f["amt"] else "ESAURITO/N.D."
+        hist_item = f"{day[8:10]}/{day[5:7]}: {txt}"
+        prev = old.get(k)
+        if prev is None:
+            new[k] = [f["rt"], f["date"], GIORNI[datetime.fromisoformat(f["date"]).weekday()], f["time"],
+                      f["num"], txt, txt, "0", day, hist_item, day]
+            continue
+        row = list(prev)
+        row[3] = f["time"] or row[3]
+        if row[5] != txt:
+            row[5], row[8] = txt, day
+            row[9] = " · ".join([h for h in row[9].split(" · ") if h][-11:] + [hist_item])
+        try:
+            row[7] = f"{(float(row[5]) / float(row[6]) - 1) * 100:.0f}"
+        except (ValueError, ZeroDivisionError):
+            row[7] = ""
+        new[k] = row
+    rows = sorted((r for r in new.values() if r[1] >= day), key=lambda r: (r[0], r[1], r[3]))
+    mat = [header] + rows
+    if len(mat) > ws.row_count:
+        ws.add_rows(len(mat) - ws.row_count + 50)
+    ws.update(values=mat, range_name=f"A1:K{len(mat)}", value_input_option="RAW")
+    if ws.row_count > len(mat):
+        ws.batch_clear([f"A{len(mat) + 1}:K{ws.row_count}"])
+    log(f"[OK] Aggiornato '{PRICES_TAB}': {len(rows)} voli.")
+
+
 def main():
     ts_str = datetime.now(ROME_TZ).strftime("%Y-%m-%d %H:%M")
     log(f"[START] Monitoraggio Forense easyJet QSR ({ts_str})\n")
@@ -588,6 +641,10 @@ def main():
     daily.update(fetch_schedule())
     _, funnel_links = fetch_funnel_airports(sess)
     update_sheets_and_diff(spreadsheet, ts_str, qsr_routes, funnel_links, daily)
+    try:
+        update_price_tab(spreadsheet, ts_str)
+    except Exception as e:
+        log(f"[WARN] Registro prezzi easyJet non aggiornato: {e}")
 
 
 if __name__ == "__main__":
