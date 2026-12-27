@@ -4,7 +4,7 @@ Uso: python pubblica_prezzi.py out/prezzi.json  (se il file esiste, ne conserva 
 import json
 import os
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 SCHEDE = {"easyJet": "EasyJet_Prezzi_QSR", "WizzAir": "WizzAir_Prezzi_QSR"}
@@ -44,6 +44,22 @@ def andamento(vecchio, voli, giorno):
     return serie
 
 
+def tariffe(kiwi, voli, oggi):
+    """Il prezzo piu' basso da Salerno per singolo aeroporto, per il sito.
+    kiwi.json: letture settimanali su Kiwi (solo diretti); scadono dopo 10 giorni o quando il volo e' partito.
+    Wizz: Kiwi non vende questi voli diretti, quindi vale il prezzo della compagnia."""
+    out = {}
+    for cod, x in kiwi.items():
+        if x["d"] >= oggi and (date.fromisoformat(oggi) - date.fromisoformat(x["il"])).days <= 10:
+            out[cod] = {"p": x["p"], "d": x["d"], "f": "Kiwi.com", "il": x["il"]}
+    for f in voli:
+        da, a = f["rt"].split("-")[:2]
+        if f["c"] == "WizzAir" and da == "QSR" and f["v"] == "EUR" and f["p"] and f["d"] >= oggi:
+            if a not in out or out[a]["f"] == "WizzAir" and f["p"] < out[a]["p"]:
+                out[a] = {"p": f["p"], "d": f["d"], "f": "WizzAir", "il": oggi}
+    return out
+
+
 def main(path):
     import gspread
     from google.oauth2.service_account import Credentials
@@ -74,6 +90,15 @@ def main(path):
     with open(path, "w", encoding="utf-8") as fh:
         json.dump({"aggiornato": ora, "voli": voli, "serie": andamento(vecchio, voli, ora[:10])},
                   fh, ensure_ascii=False, separators=(",", ":"))
+    try:
+        with open("kiwi.json", encoding="utf-8") as fh:
+            kiwi = json.load(fh)
+    except (OSError, ValueError):
+        kiwi = {}
+    rotte = tariffe(kiwi, voli, ora[:10])
+    with open(os.path.join(os.path.dirname(path) or ".", "tariffe.json"), "w", encoding="utf-8") as fh:
+        json.dump({"aggiornato": ora, "rotte": rotte}, fh, separators=(",", ":"))
+    print(f"[OK] tariffe: {', '.join(sorted(rotte))}")
 
 
 if __name__ == "__main__":
