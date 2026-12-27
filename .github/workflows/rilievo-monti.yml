@@ -1,0 +1,24 @@
+name: Rilievo dei monti (una volta sola)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/rilievo-monti.yml]
+
+permissions:
+  contents: write
+
+jobs:
+  rilievo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: mkdir /tmp/out && cp rilievo_monti.py /tmp/ && cd /tmp/out && python3 -u /tmp/rilievo_monti.py
+      - name: Pubblica nel ramo rilievo
+        run: |
+          cd /tmp/out && echo "Rilievo: Tilezen/Mapzen terrain tiles. Satellite: Sentinel-2 cloudless - https://s2maps.eu by EOX IT Services GmbH (Contains modified Copernicus Sentinel data 2016 & 2017), CC BY 4.0." > LICENZA.txt
+          git init -q -b rilievo && git config user.name github-actions && git config user.email actions@users.noreply.github.com
+          git add . && git commit -qm "Rilievo dei monti dietro agli aeroporti"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" rilievo
