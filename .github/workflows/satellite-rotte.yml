@@ -1,0 +1,28 @@
+name: Satellite lungo le rotte (una volta sola)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [satellite_rotte.py, .github/workflows/satellite-rotte.yml]
+
+permissions:
+  contents: write
+
+jobs:
+  satellite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install requests pillow numpy
+      - run: mkdir /tmp/out && python -u satellite_rotte.py /tmp/out/t
+      - name: Pubblica nel ramo satellite
+        run: |
+          cd /tmp/out && echo "Sentinel-2 cloudless - https://s2maps.eu by EOX IT Services GmbH (Contains modified Copernicus Sentinel data 2016 & 2017). CC BY 4.0. Colori ritoccati." > LICENZA.txt
+          git init -q -b satellite && git config user.name github-actions && git config user.email actions@users.noreply.github.com
+          git add . && git commit -qm "Satellite lungo le rotte di Salerno"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" satellite
