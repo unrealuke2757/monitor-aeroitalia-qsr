@@ -71,19 +71,35 @@ def controlla(page):
         raise Bloccato(testo[:120].replace("\n", " "))
 
 
+def cookie(page):
+    """Rifiuta i cookie facoltativi, se il riquadro c'e'."""
+    for no in page.get_by_role("button", name=re.compile("Rifiuta tutto|Reject all", re.I)).all():
+        try:
+            if no.is_visible():
+                no.click(timeout=4000)
+                page.wait_for_timeout(1200)
+                return
+        except Exception:
+            try:
+                no.dispatch_event("click")
+                page.wait_for_timeout(1200)
+                return
+            except Exception:
+                pass
+
+
 def leggi_volo(page, da, a, d):
     page.goto(f"https://www.easyjet.com/deeplink?lang=IT&dep={da}&dest={a}&dd={d}&apax=1&cpax=0&ipax=0&isOneWay=on",
               wait_until="domcontentloaded", timeout=45000)
     page.wait_for_timeout(5000)
     controlla(page)
-    no = page.get_by_role("button", name=re.compile("Rifiuta tutto|Reject all", re.I)).first
-    if no.is_visible():
-        no.click()
+    cookie(page)
     nel_carrello = False
     try:
         volo = page.get_by_role("button", name=re.compile(r"Seleziona volo", re.I)).first
         volo.wait_for(state="visible", timeout=25000)
-        volo.click()
+        cookie(page)
+        volo.click(timeout=15000)
         nel_carrello = True
         page.wait_for_timeout(3000)
         page.locator("button:visible", has_text=re.compile(r"^\s*Continua\s*$")).first.click(timeout=15000)
@@ -107,7 +123,7 @@ def leggi_volo(page, da, a, d):
             raise ValueError(f"mappa posti non riconosciuta: {r}")
         return r["posti"], r["occupati"]
     except Exception:
-        print("   pagina:", page.url.split("?")[0], "|", page.title())
+        print("   passo fallito sulla pagina:", page.url.split("?")[0], "|", page.title())
         print("   tasti:", [b.strip()[:40] for b in page.locator("button:visible").all_inner_texts() if b.strip()][:14])
         controlla(page)
         raise
