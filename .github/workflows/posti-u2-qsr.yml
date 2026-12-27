@@ -1,0 +1,56 @@
+name: Posti occupati easyJet QSR
+
+on:
+  workflow_dispatch:
+    inputs:
+      prova:
+        description: "Prova un volo solo, es. QSR-ORY:2027-04-30"
+        default: "QSR-ORY:2027-04-30"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: posti-u2
+  cancel-in-progress: false
+
+jobs:
+  posti:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: |
+          pip install -q playwright gspread google-auth
+          playwright install --with-deps chromium
+
+      - name: Riprendi le letture
+        run: |
+          if git ls-remote --exit-code --heads origin posti; then
+            git clone -q --depth 1 -b posti "https://github.com/${{ github.repository }}.git" out
+          else
+            mkdir out
+          fi
+
+      - name: Leggi le mappe posti
+        id: posti
+        env:
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+          PROVA: ${{ inputs.prova }}
+        run: python -u posti_u2_qsr.py out/posti.json
+
+      - name: Salva
+        if: steps.posti.outputs.nuovi != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out
+          [ -d .git ] || git init -q -b posti
+          git config user.name github-actions
+          git config user.email actions@users.noreply.github.com
+          git add posti.json
+          git commit -qm "posti easyJet aggiornati"
+          git push -q "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" posti
