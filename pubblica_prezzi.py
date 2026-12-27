@@ -62,8 +62,10 @@ def tariffe(kiwi, voli, oggi):
     return out
 
 
-# scheda: (rotta, numero volo, partenza, arrivo) = posizione delle colonne; la data e' sempre la prima
-ORARI = {"Winter_Voli": (4, 5, 2, 3), "Aeroitalia_Summer": (2, 3, 4, 5), "Ryanair_Voli": (2, None, 3, 4)}
+# scheda: (rotta, numero volo, partenza, arrivo, posti) = posizione delle colonne; la data e' sempre la prima
+ORARI = {"Winter_Voli": (4, 5, 2, 3, 6), "Aeroitalia_Summer": (2, 3, 4, 5, 7), "Ryanair_Voli": (2, None, 3, 4, 6)}
+# l'aereo si riconosce dai posti messi in vendita dalla compagnia per quel volo
+AEREI = {"XZ": {68: "AT76", 72: "AT76", 118: "E195", 148: "B737", 189: "B738"}, "FR": {189: "B738", 197: "B38M"}}
 
 
 def ora_hhmm(s):
@@ -71,26 +73,31 @@ def ora_hhmm(s):
     return f"{int(m[1]):02d}:{m[2]}" if m else ""
 
 
-def orari(schede, voli, oggi):
-    """Orari veri di partenza e arrivo, volo per volo: {data: [[da, a, numero, partenza, arrivo]]}.
+def num_posti(s):
+    return num(s) or 0
+
+
+def orari(schede, voli):
+    """Orari veri di partenza e arrivo, volo per volo: {data: [[da, a, numero, partenza, arrivo, aereo]]}.
     Ogni ora e' quella dell'aeroporto. easyJet e Wizz: nel foglio c'e' solo la partenza."""
     out = {}
 
-    def metti(d, rotta, num, std, sta):
+    def metti(d, rotta, num, std, sta, aereo=""):
         pezzi = str(rotta).upper().replace(" ", "").split("-")
-        if not re.match(r"^\d{4}-\d{2}-\d{2}$", d) or d < oggi or len(pezzi) != 2 or not std:
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", d) or len(pezzi) != 2 or not std:
             return
-        riga = [pezzi[0], pezzi[1], num, std, sta]
+        riga = [pezzi[0], pezzi[1], num, std, sta, aereo]
         giorno = out.setdefault(d, [])
         if riga not in giorno:
             giorno.append(riga)
 
     for nome, righe in schede.items():
-        c_r, c_n, c_p, c_a = ORARI[nome]
+        c_r, c_n, c_p, c_a, c_c = ORARI[nome]
+        tipi = AEREI["FR" if nome.startswith("Ryanair") else "XZ"]
         for r in righe[1:]:
-            if len(r) > max(c_r, c_a):
+            if len(r) > c_c:
                 num = re.sub(r"\D", "", str(r[c_n]).upper().replace("XZ", "")) if c_n is not None else ""
-                metti(r[0].strip(), r[c_r], num, ora_hhmm(r[c_p]), ora_hhmm(r[c_a]))
+                metti(r[0].strip(), r[c_r], num, ora_hhmm(r[c_p]), ora_hhmm(r[c_a]), tipi.get(int(num_posti(r[c_c])), ""))
     for f in voli:
         metti(f["d"], f["rt"], "", ora_hhmm(f["t"]), "")
     return dict(sorted(out.items()))
@@ -141,7 +148,7 @@ def main(path):
             schede[nome] = foglio.worksheet(nome).get_all_values()
         except gspread.WorksheetNotFound:
             print(f"[INFO] scheda {nome} non presente")
-    tutti = orari(schede, voli, ora[:10])
+    tutti = orari(schede, voli)
     with open(os.path.join(os.path.dirname(path) or ".", "orari.json"), "w", encoding="utf-8") as fh:
         json.dump({"aggiornato": ora, "voli": tutti}, fh, separators=(",", ":"))
     print(f"[OK] orari: {sum(map(len, tutti.values()))} voli in {len(tutti)} giorni")
