@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.request
@@ -29,7 +30,8 @@ SCALI = {"GOA": (44.413, 8.838), "TRN": (45.200, 7.650), "TRS": (45.827, 13.472)
 UA = {"User-Agent": "InfoVoli-QSR/1.0 (flysalerno.net/flights)", "Accept": "application/json"}
 INIZIO = "2026-12-27"  # primo giorno dell'archivio
 FINESTRA = 25      # minuti prima e dopo l'orario del volo
-DURATA = 9 * 60    # secondi di osservazione al massimo per ogni giro
+DURATA = 90 * 60   # secondi al massimo per ogni giro: GitHub parte anche ogni ora, quindi si resta svegli finche' c'e' un volo vicino
+ATTESA = 130       # si aspetta se un volo arriva o parte entro questi minuti
 PASSO = 40         # secondi tra una lettura e l'altra
 PREFISSI = {"XZ": ("AEZ",), "FR": ("RYR", "MAY", "LDA"), "RK": ("RUK",), "U2": ("EZY", "EJU", "EZS"),
             "EC": ("EJU",), "DS": ("EZS",), "W4": ("WMT", "WZZ"), "W6": ("WZZ", "WMT"), "W9": ("WUK",),
@@ -213,7 +215,7 @@ def rotazioni(righe):
             a = visti[0]
             b = y if a is x else x
             if b["stato"] in ("atteso", "non rilevato", "dedotto") and abs(minuti(x["sched"]) - minuti(y["sched"])) <= 300:
-                b.update(stato="dedotto", reg=a["reg"], mod=a["mod"], tipo=a["tipo"], hex=a["hex"], conf=a.get("conf"))
+                b.update(stato="dedotto", reg=a["reg"], mod=a["mod"], tipo=a["tipo"], hex=a["hex"], conf=None)  # confermato solo quando lo si vede
 
 
 def minuti(t):
@@ -289,7 +291,7 @@ def main(path):
     if os.environ.get("PROVA") == "1":
         c = leggi(CIELO).get("ac") or []
         print(f"[PROVA] aerei entro 45 miglia: {len(c)}", [(a.get("flight", "").strip(), a.get("r"), a.get("t"), a.get("alt_baro")) for a in c][:10])
-    ultimo, tipi, presto = 0, {}, False
+    ultimo, tipi, presto = 0, {}, 0
     try:
         for d, L in leggi(TIPI)["voli"].items():
             for q in L:
@@ -321,8 +323,8 @@ def main(path):
             except (OSError, ValueError, AttributeError) as e:
                 print(f"[AVVISO] controprova non letta: {e}")
             rotazioni(righe)
-        if not presto:  # una volta per giro
-            presto = True
+        if time.time() - presto > 240:  # ogni 4 minuti
+            presto = time.time()
             for k, v in tab.items():
                 manca = (v["quando"] - adesso).total_seconds() / 60
                 if v["verso"] == "arr" and FINESTRA < manca <= 170 and "adsb" not in righe[k].get("p", {}) and not v["canc"]:
@@ -337,10 +339,13 @@ def main(path):
                     time.sleep(1)
             rotazioni(righe)
         attesi = [v for k, v in tab.items() if righe[k]["stato"] != "cancellato" and "adsb" not in righe[k].get("p", {}) and abs((v["quando"] - adesso).total_seconds()) <= FINESTRA * 60]
-        if not attesi:
+        # voli vicini ancora senza due prove: per questi vale la pena restare
+        vicini = [v for k, v in tab.items() if righe[k]["stato"] != "cancellato" and righe[k].get("conf") is not True
+                  and -FINESTRA <= (v["quando"] - adesso).total_seconds() / 60 <= ATTESA]
+        if not attesi and not vicini:
             break
         try:
-            cielo = leggi(CIELO).get("ac") or []
+            cielo = (leggi(CIELO).get("ac") or []) if attesi else []
         except (OSError, ValueError) as e:
             print(f"[AVVISO] adsb.lol: {e}")
             cielo = []
@@ -355,27 +360,37 @@ def main(path):
             for v, a in L[:1]:
                 aggancia(righe[chiave(v)], a, adesso)
                 print(f"[OK] {v['volo']} {v['verso']}: {a['r']} {a.get('t')} a {quota(a)} ft, controprova: {prova(righe[chiave(v)])}")
-        if time.time() + PASSO > fine:
+        rotazioni(righe)
+        if json.dumps(righe, sort_keys=True) != prima:
+            prima = json.dumps(righe, sort_keys=True)
+            salva(path, righe)
+        if time.time() + 60 > fine:
             print("[INFO] ancora da riconoscere:", [v["volo"] for v in attesi if "adsb" not in righe[chiave(v)].get("p", {})])
             break
-        time.sleep(PASSO)
+        time.sleep(PASSO if attesi else 60)
     rotazioni(righe)
-    voli = sorted(righe.values(), key=lambda v: (v["d"], v["sched"], v["volo"]))
-    conti = pari(voli)
+    if json.dumps(righe, sort_keys=True) != prima:
+        salva(path, righe)
+    conti = pari(righe.values())
     for g in sorted(conti)[-2:]:
         print(f"[PARI] {g}: {conti[g]}")
-    cambiato = json.dumps(righe, sort_keys=True) != prima
-    if cambiato:
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump({"fonte": "adsb.lol (ODbL), AirLabs", "aggiornato": datetime.now(ROMA).strftime("%Y-%m-%d %H:%M"), "giorni": conti,
-                       "aerei": riepilogo(voli), "voli": voli}, fh, ensure_ascii=False, indent=0)
-        try:
-            nel_foglio(voli)
-        except Exception as e:  # il foglio e' una copia: l'archivio resta comunque nel file
-            print(f"[AVVISO] foglio non aggiornato: {e}")
-    with open(os.environ.get("GITHUB_OUTPUT", os.devnull), "a", encoding="utf-8") as fh:
-        fh.write(f"nuovi={int(cambiato)}\n")
+
+
+def salva(path, righe):
+    """Scrive l'archivio e lo pubblica subito nel ramo aerei, cosi' il sito lo vede in pochi minuti."""
+    voli = sorted(righe.values(), key=lambda v: (v["d"], v["sched"], v["volo"]))
+    cart = os.path.dirname(path) or "."
+    os.makedirs(cart, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"fonte": "adsb.lol (ODbL), AirLabs", "aggiornato": datetime.now(ROMA).strftime("%Y-%m-%d %H:%M"), "giorni": pari(voli),
+                   "aerei": riepilogo(voli), "voli": voli}, fh, ensure_ascii=False, indent=0)
+    try:
+        nel_foglio(voli)
+    except Exception as e:  # il foglio e' una copia: l'archivio resta comunque nel file
+        print(f"[AVVISO] foglio non aggiornato: {e}")
+    if os.environ.get("PUBBLICA"):
+        c = subprocess.run(["bash", "-c", os.environ["PUBBLICA"]], cwd=cart, capture_output=True, text=True)
+        print("[PUBBLICATO]" if c.returncode == 0 else f"[AVVISO] non pubblicato: {c.stderr.splitlines()[-1:] or c.returncode}")
 
 
 if __name__ == "__main__":
