@@ -1,0 +1,30 @@
+name: Immagini NASA per la scheda volo
+# Una volta sola: scarica Europa di giorno e di notte dal servizio pubblico NASA GIBS e le mette sul ramo "nasa".
+on:
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/immagini-nasa.yml"]
+permissions:
+  contents: write
+jobs:
+  scarica:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Scarica
+        run: |
+          mkdir out && cd out
+          B='https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&SRS=EPSG:4326&STYLES='
+          # riquadri da 12x13 gradi: lon -14..34, lat 32..58
+          for L in BlueMarble_NextGeneration BlueMarble_ShadedRelief_Bathymetry VIIRS_Black_Marble; do
+            for x in 0 1 2 3; do for y in 0 1; do
+              A=$((-14+x*12)); C=$((A+12)); D=$((32+y*13)); E=$((D+13))
+              curl -sSf --retry 4 -m 120 -o "${L}_${x}_${y}.jpg" "$B&LAYERS=$L&FORMAT=image/jpeg&WIDTH=2400&HEIGHT=2600&BBOX=$A,$D,$C,$E" || echo "MANCA $L $x $y"
+            done; done
+          done
+          curl -sSfL --retry 3 -m 200 -o nubi.tif https://eoimages.gsfc.nasa.gov/images/imagerecords/57000/57747/cloud_combined_8192.tif || echo "MANCA nubi"
+          ls -la; file * | head -40
+      - name: Pubblica sul ramo nasa
+        run: |
+          cd out && git init -q && git checkout -q -b nasa && git config user.name "github-actions[bot]" && git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A && git commit -qm "Immagini NASA GIBS, dominio pubblico" && git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" nasa
