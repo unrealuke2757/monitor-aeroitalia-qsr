@@ -1,6 +1,7 @@
 """Archivio degli aerei visti a Salerno (QSR).
-Quando c'e' un volo di linea intorno a quest'ora, guarda sulla rete aperta adsb.lol (dati ODbL) quale
-aereo sta partendo o arrivando e ne salva marche e modello. Una riga per volo, nessun volo privato.
+Comanda il tabellone: ogni volo previsto ha la sua riga, e a quella si aggancia l'aereo visto sulla rete
+aperta adsb.lol (dati ODbL). Stati: atteso, visto, dedotto (stesso aereo dell'altra meta' della rotazione),
+da verificare (le due meta' non coincidono), non rilevato, cancellato. Nessun volo fuori tabellone.
 Uso: python aerei_qsr.py out/aerei.json"""
 import json
 import math
@@ -17,6 +18,7 @@ QSR, NAP = (40.6204, 14.9113), (40.8860, 14.2908)
 ORARI = "https://flysalerno.net/flights/api.php?action=live"
 CIELO = "https://api.adsb.lol/v2/point/40.62/14.91/45"
 UA = {"User-Agent": "InfoVoli-QSR/1.0 (flysalerno.net/flights)", "Accept": "application/json"}
+INIZIO = "2026-12-27"  # primo giorno dell'archivio
 FINESTRA = 25      # minuti prima e dopo l'orario del volo
 DURATA = 9 * 60    # secondi di osservazione al massimo per ogni giro
 PASSO = 40         # secondi tra una lettura e l'altra
@@ -30,7 +32,10 @@ MODELLI = {"B738": "Boeing 737-800", "B38M": "Boeing 737 MAX 8", "B737": "Boeing
            "A320": "Airbus A320", "A321": "Airbus A321", "A20N": "Airbus A320neo", "A21N": "Airbus A321neo",
            "AT76": "ATR 72-600", "AT75": "ATR 72-500", "AT72": "ATR 72", "E190": "Embraer E190", "E195": "Embraer E195",
            "E290": "Embraer E190-E2", "E295": "Embraer E195-E2", "BCS1": "Airbus A220-100", "BCS3": "Airbus A220-300"}
-COLONNE = ["Data", "Volo", "Verso", "Altro_aeroporto", "Compagnia", "Marche", "Modello", "Tipo", "Ora_vista", "Quota_ft", "Hex"]
+# flotte: un modello che la compagnia non ha vuol dire aereo sbagliato
+FLOTTE = {"Aeroitalia": {"AT72", "AT75", "AT76", "E190", "E195", "B738"}, "Ryanair": {"B738", "B38M", "B737", "A320"},
+          "easyJet": {"A319", "A320", "A20N", "A321", "A21N"}, "WizzAir": {"A320", "A20N", "A321", "A21N"}, "Volotea": {"A319", "A320"}}
+COLONNE = ["Data", "Orario", "Volo", "Verso", "Altro_aeroporto", "Compagnia", "Stato", "Marche", "Modello", "Tipo", "Ora_vista", "Quota_ft", "Hex"]
 
 
 def leggi(url):
@@ -44,19 +49,21 @@ def miglia(a, b):
     return 3440.065 * 2 * math.asin(math.sqrt(h))
 
 
-def voli_vicini(live, adesso):
-    """Voli di oggi (non cancellati) con l'orario piu' aggiornato entro la finestra."""
-    out = []
+def tabellone(live):
+    """Tutti i voli del tabellone, uno per volo (i codeshare valgono uno), con l'orario piu' aggiornato."""
+    out = {}
     for verso in ("dep", "arr"):
         for v in live.get(verso) or []:
-            ora = v.get("act") or v.get("est") or v.get("sched") or ""
-            if v.get("st") == "cancel" or not v.get("codes") or not re.fullmatch(r"\d{2}:\d{2}", ora):
+            sched = v.get("sched") or ""
+            ora = v.get("act") or v.get("est") or sched
+            if not v.get("codes") or (v.get("date") or "") < INIZIO or not re.fullmatch(r"\d{2}:\d{2}", sched) or not re.fullmatch(r"\d{2}:\d{2}", ora):
                 continue
             quando = datetime.fromisoformat(f"{v['date']}T{ora}").replace(tzinfo=ROMA)
-            if v.get("sched") and ora < v["sched"] and int(v["sched"][:2]) - int(ora[:2]) > 12:
+            if int(sched[:2]) - int(ora[:2]) > 12:
                 quando += timedelta(days=1)  # volo della sera finito dopo mezzanotte
-            if abs((quando - adesso).total_seconds()) <= FINESTRA * 60:
-                out.append({"d": v["date"], "volo": v["codes"][0], "verso": verso, "altro": v.get("other") or "", "quando": quando})
+            x = {"d": v["date"], "volo": v["codes"][0], "verso": verso, "altro": v.get("other") or "", "sched": sched,
+                 "quando": quando, "canc": v.get("st") == "cancel" or v.get("status") == "cancelled"}
+            out[chiave(x)] = x
     return out
 
 
@@ -76,6 +83,8 @@ def riconosci(volo, cielo):
         nome, q = (a.get("flight") or "").strip().upper(), quota(a)
         if not a.get("r") or q is None or a.get("lat") is None or not nome.startswith(prefissi):
             continue
+        if a.get("t") not in FLOTTE.get(COMPAGNIE.get(sigla), {a.get("t")}):
+            continue
         dq, dn = miglia((a["lat"], a["lon"]), QSR), miglia((a["lat"], a["lon"]), NAP)
         sale = a.get("baro_rate") or a.get("geom_rate") or 0
         if nome[3:].lstrip("0") == numero and dq <= 45:
@@ -93,11 +102,50 @@ def riconosci(volo, cielo):
     return primo[2]
 
 
-def riga(volo, a, adesso):
+def riga(v):
+    return {"d": v["d"], "sched": v["sched"], "volo": v["volo"], "verso": v["verso"], "altro": v["altro"],
+            "comp": COMPAGNIE.get(v["volo"][:2], v["volo"][:2]), "stato": "atteso"}
+
+
+def aggancia(x, a, adesso):
     tipo = a.get("t") or ""
-    return {"d": volo["d"], "volo": volo["volo"], "verso": volo["verso"], "altro": volo["altro"],
-            "comp": COMPAGNIE.get(volo["volo"][:2], volo["volo"][:2]), "reg": a["r"], "mod": MODELLI.get(tipo, tipo),
-            "tipo": tipo, "ora": adesso.strftime("%H:%M"), "ft": quota(a), "hex": a.get("hex", "")}
+    x.update(stato="visto", reg=a["r"], mod=MODELLI.get(tipo, tipo), tipo=tipo, ora=adesso.strftime("%H:%M"), ft=quota(a), hex=a.get("hex", ""))
+
+
+def aggiorna(righe, tab, adesso):
+    """Allinea le righe al tabellone e chiude i voli passati. righe: {chiave: riga}."""
+    for k, v in tab.items():
+        x = righe.setdefault(k, riga(v))
+        if v["canc"]:
+            for c in ("reg", "mod", "tipo", "ora", "ft", "hex"):
+                x.pop(c, None)
+            x["stato"] = "cancellato"
+        elif x["stato"] == "cancellato":
+            x["stato"] = "atteso"  # rimesso in programma
+        if x["stato"] == "atteso" and (adesso - v["quando"]).total_seconds() > (FINESTRA + 20) * 60:
+            x["stato"] = "non rilevato"
+    for x in righe.values():
+        if x["stato"] == "atteso" and x["d"] < (adesso - timedelta(hours=6)).strftime("%Y-%m-%d"):
+            x["stato"] = "non rilevato"
+    rotazioni(righe)
+
+
+def rotazioni(righe):
+    """Andata e ritorno (numeri consecutivi, stesso giorno e stesso scalo) sono lo stesso aereo: si controllano a vicenda."""
+    per = {}
+    for x in righe.values():
+        n = re.sub(r"\D", "", x["volo"][2:])
+        if n:
+            per[(x["d"], x["volo"][:2], x["altro"], int(n))] = x
+    for (d, c, o, n), x in per.items():
+        y = per.get((d, c, o, n + 1))
+        if not y or x["verso"] == y["verso"]:
+            continue
+        for a, b in ((x, y), (y, x)):
+            if a["stato"] == "visto" and b["stato"] in ("non rilevato", "dedotto"):
+                b.update(stato="dedotto", reg=a["reg"], mod=a["mod"], tipo=a["tipo"], hex=a["hex"])
+        if x["stato"] == y["stato"] == "visto" and x["reg"] != y["reg"]:
+            x["stato"] = y["stato"] = "da verificare"
 
 
 def chiave(x):
@@ -107,7 +155,9 @@ def chiave(x):
 def riepilogo(voli):
     """Per ogni aereo: quante volte e' atterrato o partito, giorni diversi, prima e ultima volta."""
     out = {}
-    for v in sorted(voli, key=lambda v: (v["d"], v["ora"])):
+    for v in sorted(voli, key=lambda v: (v["d"], v["sched"])):
+        if v["stato"] not in ("visto", "dedotto"):
+            continue
         r = out.setdefault(v["reg"], {"mod": v["mod"], "comp": v["comp"], "voli": 0, "giorni": [], "prima": v["d"], "ultima": v["d"]})
         r["voli"] += 1
         r["ultima"] = v["d"]
@@ -118,77 +168,96 @@ def riepilogo(voli):
     return out
 
 
-def nel_foglio(nuovi):
+def pari(voli):
+    """Giorno per giorno: previsti = visti + dedotti + da verificare + non rilevati + cancellati + ancora attesi."""
+    out = {}
+    for v in voli:
+        g = out.setdefault(v["d"], {"previsti": 0})
+        g["previsti"] += 1
+        g[v["stato"]] = g.get(v["stato"], 0) + 1
+    return out
+
+
+def nel_foglio(voli):
     import gspread
     from google.oauth2.service_account import Credentials
     creds = Credentials.from_service_account_info(
         json.loads(os.environ["GOOGLE_CREDENTIALS_JSON"]),
         scopes=["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"])
     foglio = gspread.authorize(creds).open("Monitoraggio_Aeroitalia_QSR")
+    tab = [COLONNE] + [[x["d"], x["sched"], x["volo"], "Partenza" if x["verso"] == "dep" else "Arrivo", x["altro"], x["comp"], x["stato"],
+                        x.get("reg", ""), x.get("mod", ""), x.get("tipo", ""), x.get("ora", ""), x.get("ft", ""), x.get("hex", "")]
+                       for x in reversed(voli)]  # i piu' recenti in alto
     try:
         ws = foglio.worksheet("Aerei_QSR")
     except gspread.WorksheetNotFound:
-        ws = foglio.add_worksheet("Aerei_QSR", rows=2000, cols=len(COLONNE))
-        ws.append_row(COLONNE)
-    ws.append_rows([[x["d"], x["volo"], "Partenza" if x["verso"] == "dep" else "Arrivo", x["altro"], x["comp"], x["reg"],
-                     x["mod"], x["tipo"], x["ora"], x["ft"], x["hex"]] for x in nuovi])
+        ws = foglio.add_worksheet("Aerei_QSR", rows=len(tab) + 500, cols=len(COLONNE))
+    if ws.row_count < len(tab):
+        ws.resize(rows=len(tab) + 500)
+    ws.update(range_name="A1", values=tab)
 
 
 def main(path):
     try:
         with open(path, encoding="utf-8") as fh:
-            voli = json.load(fh)["voli"]
+            righe = {chiave(v): v for v in json.load(fh)["voli"]}
     except FileNotFoundError:
-        voli = []
-    fatti, nuovi, fine = {chiave(v) for v in voli}, [], time.time() + DURATA
+        righe = {}
+    prima, fine = json.dumps(righe, sort_keys=True), time.time() + DURATA
     if os.environ.get("PROVA") == "1":
-        c, o = leggi(CIELO).get("ac") or [], leggi(ORARI)
-        print(f"[PROVA] orari dal sito: {len(o.get('dep') or [])} partenze, {len(o.get('arr') or [])} arrivi")
+        c = leggi(CIELO).get("ac") or []
         print(f"[PROVA] aerei entro 45 miglia: {len(c)}", [(a.get("flight", "").strip(), a.get("r"), a.get("t"), a.get("alt_baro")) for a in c][:10])
+    ultimo = 0
     while True:
         adesso = datetime.now(ROMA)
-        try:
-            live = leggi(ORARI)
-        except (OSError, ValueError) as e:
-            print(f"[AVVISO] orari del sito non letti: {e}")
-            break
-        attesi = [v for v in voli_vicini(live, adesso) if chiave(v) not in fatti]
-        if not attesi:
-            print("[INFO] nessun volo da riconoscere adesso")
-            break
-        for _ in range(4):  # gli orari si rileggono ogni quattro letture del cielo
+        if time.time() - ultimo > 150:
             try:
-                cielo = leggi(CIELO).get("ac") or []
+                tab = tabellone(leggi(ORARI))
             except (OSError, ValueError) as e:
-                print(f"[AVVISO] adsb.lol: {e}")
-                cielo = []
-            adesso = datetime.now(ROMA)
-            for v in list(attesi):
-                a = riconosci(v, cielo)
-                if a:
-                    x = riga(v, a, adesso)
-                    print(f"[OK] {x['volo']} {x['verso']}: {x['reg']} {x['mod']} a {x['ft']} ft")
-                    nuovi.append(x)
-                    fatti.add(chiave(v))
-                    attesi.remove(v)
-            if not attesi or time.time() + PASSO > fine:
+                print(f"[AVVISO] tabellone non letto: {e}")
                 break
-            time.sleep(PASSO)
-        if time.time() + PASSO > fine:
-            print("[INFO] ancora da riconoscere:", [v["volo"] for v in attesi])
+            ultimo = time.time()
+            aggiorna(righe, tab, adesso)
+        attesi = [v for k, v in tab.items() if righe[k]["stato"] == "atteso" and abs((v["quando"] - adesso).total_seconds()) <= FINESTRA * 60]
+        if not attesi:
             break
-    voli += nuovi
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump({"fonte": "adsb.lol (ODbL)", "aggiornato": datetime.now(ROMA).strftime("%Y-%m-%d %H:%M"), "voli": voli, "aerei": riepilogo(voli)},
-                  fh, ensure_ascii=False, indent=0)
-    if nuovi:
         try:
-            nel_foglio(nuovi)
+            cielo = leggi(CIELO).get("ac") or []
+        except (OSError, ValueError) as e:
+            print(f"[AVVISO] adsb.lol: {e}")
+            cielo = []
+        presi = {}
+        for v in attesi:
+            a = riconosci(v, cielo)
+            if a:
+                presi.setdefault(a["r"], []).append((v, a))
+        for reg, L in presi.items():
+            if len(L) > 1:  # lo stesso aereo andrebbe bene per due voli: vince solo il numero di volo uguale
+                L = [(v, a) for v, a in L if (a.get("flight") or "").strip()[3:].lstrip("0") == re.sub(r"\D", "", v["volo"][2:]).lstrip("0")]
+            for v, a in L[:1]:
+                aggancia(righe[chiave(v)], a, adesso)
+                print(f"[OK] {v['volo']} {v['verso']}: {a['r']} {a.get('t')} a {quota(a)} ft")
+        if time.time() + PASSO > fine:
+            print("[INFO] ancora da riconoscere:", [v["volo"] for v in attesi if righe[chiave(v)]["stato"] == "atteso"])
+            break
+        time.sleep(PASSO)
+    rotazioni(righe)
+    voli = sorted(righe.values(), key=lambda v: (v["d"], v["sched"], v["volo"]))
+    conti = pari(voli)
+    for g in sorted(conti)[-2:]:
+        print(f"[PARI] {g}: {conti[g]}")
+    cambiato = json.dumps(righe, sort_keys=True) != prima
+    if cambiato:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"fonte": "adsb.lol (ODbL)", "aggiornato": datetime.now(ROMA).strftime("%Y-%m-%d %H:%M"), "giorni": conti,
+                       "aerei": riepilogo(voli), "voli": voli}, fh, ensure_ascii=False, indent=0)
+        try:
+            nel_foglio(voli)
         except Exception as e:  # il foglio e' una copia: l'archivio resta comunque nel file
             print(f"[AVVISO] foglio non aggiornato: {e}")
     with open(os.environ.get("GITHUB_OUTPUT", os.devnull), "a", encoding="utf-8") as fh:
-        fh.write(f"nuovi={len(nuovi)}\n")
+        fh.write(f"nuovi={int(cambiato)}\n")
 
 
 if __name__ == "__main__":
