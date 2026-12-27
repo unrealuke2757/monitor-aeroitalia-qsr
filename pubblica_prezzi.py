@@ -3,6 +3,7 @@ pagina statistiche dell'area riservata del sito. Non interroga le compagnie: leg
 Uso: python pubblica_prezzi.py out/prezzi.json  (se il file esiste, ne conserva l'andamento giorno per giorno)."""
 import json
 import os
+import re
 import sys
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
@@ -61,6 +62,40 @@ def tariffe(kiwi, voli, oggi):
     return out
 
 
+# scheda: (rotta, numero volo, partenza, arrivo) = posizione delle colonne; la data e' sempre la prima
+ORARI = {"Winter_Voli": (4, 5, 2, 3), "Aeroitalia_Summer": (2, 3, 4, 5), "Ryanair_Voli": (2, None, 3, 4)}
+
+
+def ora_hhmm(s):
+    m = re.match(r"^(\d{1,2}):(\d{2})", str(s).strip())
+    return f"{int(m[1]):02d}:{m[2]}" if m else ""
+
+
+def orari(schede, voli, oggi):
+    """Orari veri di partenza e arrivo, volo per volo: {data: [[da, a, numero, partenza, arrivo]]}.
+    Ogni ora e' quella dell'aeroporto. easyJet e Wizz: nel foglio c'e' solo la partenza."""
+    out = {}
+
+    def metti(d, rotta, num, std, sta):
+        pezzi = str(rotta).upper().replace(" ", "").split("-")
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", d) or d < oggi or len(pezzi) != 2 or not std:
+            return
+        riga = [pezzi[0], pezzi[1], num, std, sta]
+        giorno = out.setdefault(d, [])
+        if riga not in giorno:
+            giorno.append(riga)
+
+    for nome, righe in schede.items():
+        c_r, c_n, c_p, c_a = ORARI[nome]
+        for r in righe[1:]:
+            if len(r) > max(c_r, c_a):
+                num = re.sub(r"\D", "", str(r[c_n]).upper().replace("XZ", "")) if c_n is not None else ""
+                metti(r[0].strip(), r[c_r], num, ora_hhmm(r[c_p]), ora_hhmm(r[c_a]))
+    for f in voli:
+        metti(f["d"], f["rt"], "", ora_hhmm(f["t"]), "")
+    return dict(sorted(out.items()))
+
+
 def main(path):
     import gspread
     from google.oauth2.service_account import Credentials
@@ -100,6 +135,18 @@ def main(path):
     with open(os.path.join(os.path.dirname(path) or ".", "tariffe.json"), "w", encoding="utf-8") as fh:
         json.dump({"aggiornato": ora, "rotte": rotte}, fh, separators=(",", ":"))
     print(f"[OK] tariffe: {', '.join(sorted(rotte))}")
+    schede = {}
+    for nome in ORARI:
+        try:
+            schede[nome] = foglio.worksheet(nome).get_all_values()
+        except gspread.WorksheetNotFound:
+            print(f"[INFO] scheda {nome} non presente")
+    tutti = orari(schede, voli, ora[:10])
+    with open(os.path.join(os.path.dirname(path) or ".", "orari.json"), "w", encoding="utf-8") as fh:
+        json.dump({"aggiornato": ora, "voli": tutti}, fh, separators=(",", ":"))
+    print(f"[OK] orari: {sum(map(len, tutti.values()))} voli in {len(tutti)} giorni")
+    for x in tutti.get(ora[:10], []):
+        print("     oggi", *x)
 
 
 if __name__ == "__main__":
