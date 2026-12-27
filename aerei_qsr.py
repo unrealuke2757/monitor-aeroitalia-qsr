@@ -1,7 +1,10 @@
 """Archivio degli aerei visti a Salerno (QSR).
 Comanda il tabellone: ogni volo previsto ha la sua riga, e a quella si aggancia l'aereo visto sulla rete
 aperta adsb.lol (dati ODbL). Stati: atteso, visto, dedotto (stesso aereo dell'altra meta' della rotazione),
-da verificare (le due meta' non coincidono), non rilevato, cancellato. Nessun volo fuori tabellone.
+da verificare (le fonti non coincidono), non rilevato, cancellato. Nessun volo fuori tabellone.
+Controprova delle marche ("conf"): true = due fonti indipendenti uguali, oppure andata e ritorno con lo stesso aereo;
+null = una sola fonte ma col numero di volo esatto; false = indizio debole o fonti discordi, il sito non le mostra.
+Fonti: transponder (adsb.lol) e AirLabs (numero di volo e tratta, letta dal sito).
 Uso: python aerei_qsr.py out/aerei.json"""
 import json
 import math
@@ -17,6 +20,12 @@ ROMA = ZoneInfo("Europe/Rome")
 QSR, NAP = (40.6204, 14.9113), (40.8860, 14.2908)
 ORARI = "https://flysalerno.net/flights/api.php?action=live"
 CIELO = "https://api.adsb.lol/v2/point/40.62/14.91/45"
+PER_NOME = "https://api.adsb.lol/v2/callsign/"
+AIRLABS = "https://flysalerno.net/flights/marche.php"
+TIPI = "https://raw.githubusercontent.com/unrealuke2757/monitor-aeroitalia-qsr/dati/orari.json"
+SCALI = {"GOA": (44.413, 8.838), "TRN": (45.200, 7.650), "TRS": (45.827, 13.472), "MXP": (45.630, 8.723), "LIN": (45.445, 9.277),
+         "BGY": (45.669, 9.704), "LGW": (51.148, -0.190), "BSL": (47.599, 7.529), "ORY": (48.723, 2.379), "TIA": (41.415, 19.721),
+         "BUD": (47.437, 19.256), "WMI": (52.451, 20.652)}
 UA = {"User-Agent": "InfoVoli-QSR/1.0 (flysalerno.net/flights)", "Accept": "application/json"}
 INIZIO = "2026-12-27"  # primo giorno dell'archivio
 FINESTRA = 25      # minuti prima e dopo l'orario del volo
@@ -35,7 +44,7 @@ MODELLI = {"B738": "Boeing 737-800", "B38M": "Boeing 737 MAX 8", "B737": "Boeing
 # flotte: un modello che la compagnia non ha vuol dire aereo sbagliato
 FLOTTE = {"Aeroitalia": {"AT72", "AT75", "AT76", "E190", "E195", "B738"}, "Ryanair": {"B738", "B38M", "B737", "A320"},
           "easyJet": {"A319", "A320", "A20N", "A321", "A21N"}, "WizzAir": {"A320", "A20N", "A321", "A21N"}, "Volotea": {"A319", "A320"}}
-COLONNE = ["Data", "Orario", "Volo", "Verso", "Altro_aeroporto", "Compagnia", "Stato", "Marche", "Modello", "Tipo", "Ora_vista", "Quota_ft", "Hex"]
+COLONNE = ["Data", "Orario", "Volo", "Verso", "Altro_aeroporto", "Compagnia", "Stato", "Marche", "Modello", "Tipo", "Ora_vista", "Quota_ft", "Hex", "Controprova"]
 
 
 def leggi(url):
@@ -107,9 +116,59 @@ def riga(v):
             "comp": COMPAGNIE.get(v["volo"][:2], v["volo"][:2]), "stato": "atteso"}
 
 
-def aggancia(x, a, adesso):
-    tipo = a.get("t") or ""
-    x.update(stato="visto", reg=a["r"], mod=MODELLI.get(tipo, tipo), tipo=tipo, ora=adesso.strftime("%H:%M"), ft=quota(a), hex=a.get("hex", ""))
+def numero(volo):
+    return re.sub(r"\D", "", volo[2:]).lstrip("0")
+
+
+def uguali(a, b):
+    return re.sub(r"[^A-Z0-9]", "", (a or "").upper()) == re.sub(r"[^A-Z0-9]", "", (b or "").upper())
+
+
+def aggancia(x, a, adesso, forte=None):
+    """Aereo letto dal transponder. forte = il numero di volo trasmesso e' proprio quello."""
+    if forte is None:
+        forte = (a.get("flight") or "").strip()[3:].lstrip("0") == numero(x["volo"])
+    x.setdefault("p", {})["adsb"] = {"reg": a["r"], "tipo": a.get("t") or "", "hex": a.get("hex", ""), "ft": quota(a),
+                                     "ora": adesso.strftime("%H:%M"), "forte": bool(forte)}
+    decidi(x)
+
+
+def da_airlabs(x, m):
+    x.setdefault("p", {})["airlabs"] = {"reg": m["r"], "tipo": m.get("t", ""), "hex": m.get("h", ""), "ora": m.get("ora", "")}
+    decidi(x)
+
+
+def decidi(x):
+    """Mette insieme le fonti. Due uguali: confermato. Diverse: da verificare, e le marche non escono."""
+    a, b = x.get("p", {}).get("adsb"), x.get("p", {}).get("airlabs")
+    if not a and not b:
+        return
+    f = a or b
+    tipo = f["tipo"] or (b or {}).get("tipo", "")
+    x.update(stato="visto", reg=f["reg"], tipo=tipo, mod=MODELLI.get(tipo, tipo), hex=f["hex"], ora=f["ora"], ft=f.get("ft"))
+    if a and b:
+        x["conf"] = uguali(a["reg"], b["reg"])
+        if not x["conf"]:
+            x["stato"] = "da verificare"
+    else:
+        x["conf"] = None if (b or a["forte"]) else False
+        att = x.get("previsto")  # una sola fonte e modello diverso da quello della compagnia: serve la seconda
+        if att and tipo and att != tipo and not {att, tipo} <= {"B738", "B38M"}:
+            x["conf"] = False
+
+
+def cerca_presto(v, adesso):
+    """Arrivi ancora lontani: si cerca il numero di volo appena l'aereo decolla dall'altra citta'."""
+    sigla, n, scalo = v["volo"][:2], numero(v["volo"]), SCALI.get(v["altro"])
+    if sigla not in PREFISSI or not scalo:
+        return None
+    for a in leggi(PER_NOME + PREFISSI[sigla][0] + n).get("ac") or []:
+        if not a.get("r") or a.get("lat") is None or quota(a) is None or a.get("t") not in FLOTTE.get(COMPAGNIE.get(sigla), {a.get("t")}):
+            continue
+        qui = (a["lat"], a["lon"])
+        if miglia(scalo, qui) + miglia(qui, QSR) <= 1.35 * miglia(scalo, QSR) + 25:  # sta davvero facendo quella tratta
+            return a
+    return None
 
 
 def aggiorna(righe, tab, adesso):
@@ -117,7 +176,7 @@ def aggiorna(righe, tab, adesso):
     for k, v in tab.items():
         x = righe.setdefault(k, riga(v))
         if v["canc"]:
-            for c in ("reg", "mod", "tipo", "ora", "ft", "hex"):
+            for c in ("reg", "mod", "tipo", "ora", "ft", "hex", "conf", "p"):
                 x.pop(c, None)
             x["stato"] = "cancellato"
         elif x["stato"] == "cancellato":
@@ -141,11 +200,24 @@ def rotazioni(righe):
         y = per.get((d, c, o, n + 1))
         if not y or x["verso"] == y["verso"]:
             continue
-        for a, b in ((x, y), (y, x)):
-            if a["stato"] == "visto" and b["stato"] in ("non rilevato", "dedotto"):
-                b.update(stato="dedotto", reg=a["reg"], mod=a["mod"], tipo=a["tipo"], hex=a["hex"])
-        if x["stato"] == y["stato"] == "visto" and x["reg"] != y["reg"]:
-            x["stato"] = y["stato"] = "da verificare"
+        visti = [z for z in (x, y) if z["stato"] in ("visto", "da verificare") and z.get("reg")]
+        if len(visti) == 2:
+            if uguali(x["reg"], y["reg"]):
+                if x["stato"] == y["stato"] == "visto":
+                    x["conf"] = y["conf"] = True  # andata e ritorno con lo stesso aereo
+            else:
+                for z, w in ((x, y), (y, x)):  # una meta' provata da due fonti resta; l'altra va controllata
+                    if z.get("conf") is not True or len(z.get("p", {})) < 2:
+                        z["stato"], z["conf"] = "da verificare", False
+        elif visti and visti[0]["stato"] == "visto" and visti[0].get("conf") is not False:
+            a = visti[0]
+            b = y if a is x else x
+            if b["stato"] in ("atteso", "non rilevato", "dedotto") and abs(minuti(x["sched"]) - minuti(y["sched"])) <= 300:
+                b.update(stato="dedotto", reg=a["reg"], mod=a["mod"], tipo=a["tipo"], hex=a["hex"], conf=a.get("conf"))
+
+
+def minuti(t):
+    return int(t[:2]) * 60 + int(t[3:5])
 
 
 def chiave(x):
@@ -156,7 +228,7 @@ def riepilogo(voli):
     """Per ogni aereo: quante volte e' atterrato o partito, giorni diversi, prima e ultima volta."""
     out = {}
     for v in sorted(voli, key=lambda v: (v["d"], v["sched"])):
-        if v["stato"] not in ("visto", "dedotto"):
+        if v["stato"] not in ("visto", "dedotto") or v.get("conf", None) is False:
             continue
         r = out.setdefault(v["reg"], {"mod": v["mod"], "comp": v["comp"], "voli": 0, "giorni": [], "prima": v["d"], "ultima": v["d"]})
         r["voli"] += 1
@@ -178,6 +250,16 @@ def pari(voli):
     return out
 
 
+def prova(x):
+    if not x.get("reg"):
+        return ""
+    if x["stato"] == "da verificare":
+        return "fonti discordi: " + ", ".join(f"{k} {q['reg']}" for k, q in x.get("p", {}).items())
+    if x.get("conf") is True:
+        return "due fonti" if len(x.get("p", {})) > 1 else "andata e ritorno"
+    return "una fonte" if x.get("conf") is None else "da confermare"
+
+
 def nel_foglio(voli):
     import gspread
     from google.oauth2.service_account import Credentials
@@ -186,14 +268,14 @@ def nel_foglio(voli):
         scopes=["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"])
     foglio = gspread.authorize(creds).open("Monitoraggio_Aeroitalia_QSR")
     tab = [COLONNE] + [[x["d"], x["sched"], x["volo"], "Partenza" if x["verso"] == "dep" else "Arrivo", x["altro"], x["comp"], x["stato"],
-                        x.get("reg", ""), x.get("mod", ""), x.get("tipo", ""), x.get("ora", ""), x.get("ft", ""), x.get("hex", "")]
+                        x.get("reg", ""), x.get("mod", ""), x.get("tipo", ""), x.get("ora", ""), x.get("ft") if x.get("ft") is not None else "", x.get("hex", ""), prova(x)]
                        for x in reversed(voli)]  # i piu' recenti in alto
     try:
         ws = foglio.worksheet("Aerei_QSR")
     except gspread.WorksheetNotFound:
         ws = foglio.add_worksheet("Aerei_QSR", rows=len(tab) + 500, cols=len(COLONNE))
-    if ws.row_count < len(tab):
-        ws.resize(rows=len(tab) + 500)
+    if ws.row_count < len(tab) or ws.col_count < len(COLONNE):
+        ws.resize(rows=max(ws.row_count, len(tab) + 500), cols=max(ws.col_count, len(COLONNE)))
     ws.update(range_name="A1", values=tab)
 
 
@@ -207,7 +289,15 @@ def main(path):
     if os.environ.get("PROVA") == "1":
         c = leggi(CIELO).get("ac") or []
         print(f"[PROVA] aerei entro 45 miglia: {len(c)}", [(a.get("flight", "").strip(), a.get("r"), a.get("t"), a.get("alt_baro")) for a in c][:10])
-    ultimo = 0
+    ultimo, tipi, presto = 0, {}, False
+    try:
+        for d, L in leggi(TIPI)["voli"].items():
+            for q in L:
+                if len(q) > 5 and q[5] and d >= INIZIO:
+                    verso, altro = ("dep", q[1]) if q[0] == "QSR" else ("arr", q[0])
+                    tipi[(d, verso, altro, q[2])] = q[5]
+    except (OSError, ValueError, KeyError) as e:
+        print(f"[AVVISO] tipi previsti non letti: {e}")
     while True:
         adesso = datetime.now(ROMA)
         if time.time() - ultimo > 150:
@@ -218,7 +308,35 @@ def main(path):
                 break
             ultimo = time.time()
             aggiorna(righe, tab, adesso)
-        attesi = [v for k, v in tab.items() if righe[k]["stato"] == "atteso" and abs((v["quando"] - adesso).total_seconds()) <= FINESTRA * 60]
+            for x in righe.values():
+                t = tipi.get((x["d"], x["verso"], x["altro"], numero(x["volo"]))) or tipi.get((x["d"], x["verso"], x["altro"], ""))
+                if t:
+                    x["previsto"] = t
+            try:  # seconda fonte: numero di volo e tratta
+                for k, m in (leggi(AIRLABS).get("v") or {}).items():
+                    for x in righe.values():
+                        if k == f"{x['d']}|{x['verso']}|{numero(x['volo'])}" and x["stato"] != "cancellato" and "airlabs" not in x.get("p", {}):
+                            da_airlabs(x, m)
+                            print(f"[AIRLABS] {x['volo']} {x['verso']}: {m['r']}, controprova: {prova(x)}")
+            except (OSError, ValueError, AttributeError) as e:
+                print(f"[AVVISO] controprova non letta: {e}")
+            rotazioni(righe)
+        if not presto:  # una volta per giro
+            presto = True
+            for k, v in tab.items():
+                manca = (v["quando"] - adesso).total_seconds() / 60
+                if v["verso"] == "arr" and FINESTRA < manca <= 170 and "adsb" not in righe[k].get("p", {}) and not v["canc"]:
+                    try:
+                        a = cerca_presto(v, adesso)
+                    except (OSError, ValueError) as e:
+                        print(f"[AVVISO] {v['volo']}: {e}")
+                        continue
+                    if a:
+                        aggancia(righe[k], a, adesso, True)
+                        print(f"[PRESTO] {v['volo']}: {a['r']} {a.get('t')} a {manca:.0f} minuti dall'arrivo")
+                    time.sleep(1)
+            rotazioni(righe)
+        attesi = [v for k, v in tab.items() if righe[k]["stato"] != "cancellato" and "adsb" not in righe[k].get("p", {}) and abs((v["quando"] - adesso).total_seconds()) <= FINESTRA * 60]
         if not attesi:
             break
         try:
@@ -233,12 +351,12 @@ def main(path):
                 presi.setdefault(a["r"], []).append((v, a))
         for reg, L in presi.items():
             if len(L) > 1:  # lo stesso aereo andrebbe bene per due voli: vince solo il numero di volo uguale
-                L = [(v, a) for v, a in L if (a.get("flight") or "").strip()[3:].lstrip("0") == re.sub(r"\D", "", v["volo"][2:]).lstrip("0")]
+                L = [(v, a) for v, a in L if (a.get("flight") or "").strip()[3:].lstrip("0") == numero(v["volo"])]
             for v, a in L[:1]:
                 aggancia(righe[chiave(v)], a, adesso)
-                print(f"[OK] {v['volo']} {v['verso']}: {a['r']} {a.get('t')} a {quota(a)} ft")
+                print(f"[OK] {v['volo']} {v['verso']}: {a['r']} {a.get('t')} a {quota(a)} ft, controprova: {prova(righe[chiave(v)])}")
         if time.time() + PASSO > fine:
-            print("[INFO] ancora da riconoscere:", [v["volo"] for v in attesi if righe[chiave(v)]["stato"] == "atteso"])
+            print("[INFO] ancora da riconoscere:", [v["volo"] for v in attesi if "adsb" not in righe[chiave(v)].get("p", {})])
             break
         time.sleep(PASSO)
     rotazioni(righe)
@@ -250,7 +368,7 @@ def main(path):
     if cambiato:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
-            json.dump({"fonte": "adsb.lol (ODbL)", "aggiornato": datetime.now(ROMA).strftime("%Y-%m-%d %H:%M"), "giorni": conti,
+            json.dump({"fonte": "adsb.lol (ODbL), AirLabs", "aggiornato": datetime.now(ROMA).strftime("%Y-%m-%d %H:%M"), "giorni": conti,
                        "aerei": riepilogo(voli), "voli": voli}, fh, ensure_ascii=False, indent=0)
         try:
             nel_foglio(voli)
