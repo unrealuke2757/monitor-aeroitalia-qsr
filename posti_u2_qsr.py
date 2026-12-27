@@ -89,6 +89,9 @@ def cookie(page):
 
 
 def leggi_volo(page, da, a, d):
+    risposte = []
+    page.on("response", lambda q: risposte.append(f"{q.status} {q.url.split('?')[0].replace('https://www.easyjet.com', '')[:80]}")
+            if "easyjet.com" in q.url and q.request.resource_type in ("xhr", "fetch") else None)
     page.goto(f"https://www.easyjet.com/deeplink?lang=IT&dep={da}&dest={a}&dd={d}&apax=1&cpax=0&ipax=0&isOneWay=on",
               wait_until="domcontentloaded", timeout=45000)
     page.wait_for_timeout(5000)
@@ -125,6 +128,11 @@ def leggi_volo(page, da, a, d):
     except Exception:
         print("   passo fallito sulla pagina:", page.url.split("?")[0], "|", page.title())
         print("   tasti:", [b.strip()[:40] for b in page.locator("button:visible").all_inner_texts() if b.strip()][:14])
+        for q in risposte[-25:]:
+            print("   ", q)
+        print("   testo:", re.sub(r"\s+", " ", page.locator("body").inner_text(timeout=8000))[:900])
+        if any(q.startswith(("403", "429")) and "avail" in q for q in risposte):
+            raise Bloccato("la ricerca voli risponde 403/429")
         controlla(page)
         raise
     finally:
