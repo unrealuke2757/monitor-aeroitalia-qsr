@@ -100,7 +100,18 @@ def leggi_volo(page, da, a, d):
     nel_carrello = False
     try:
         volo = page.get_by_role("button", name=re.compile(r"Seleziona volo", re.I)).first
-        volo.wait_for(state="visible", timeout=25000)
+        for _ in range(12):  # la finestra "Ti diamo il benvenuto" copre i voli finche' non si preme Continua
+            if volo.is_visible():
+                break
+            if page.get_by_text(re.compile("Ti diamo il benvenuto", re.I)).first.is_visible():
+                for b in page.get_by_role("button", name=re.compile(r"^\s*Continua\s*$")).all():
+                    try:
+                        if b.is_visible() and b.is_enabled():
+                            b.click(timeout=2000)
+                    except Exception:
+                        pass
+            page.wait_for_timeout(2500)
+        volo.wait_for(state="visible", timeout=8000)
         cookie(page)
         volo.click(timeout=15000)
         nel_carrello = True
