@@ -63,7 +63,7 @@ def piano():
     P[8] = corridoio(8, 70, 90)
     P[9] = corridoio(9, 40, 55)
     P[10] = corridoio(10, 24, 38)
-    P[11] = corridoio(11, 13, 28)
+    P[11] = corridoio(11, 9, 22)
     return P
 
 
@@ -83,12 +83,14 @@ def colore(im):
     """Mare di un solo blu (nell'originale cambia di colpo lontano dalla costa) e terra piu' luminosa."""
     a = np.asarray(im).astype(np.float32)
     r, g, b = a[..., 0], a[..., 1], a[..., 2]
-    mare = np.clip((b - np.maximum(r, g * .92) - 6) / 16, 0, 1) * np.clip((118 - (r + g + b) / 3) / 30, 0, 1)
+    mare = np.clip((b - np.maximum(r, g * .92) - 4) / 9, 0, 1) * np.clip((118 - (r + g + b) / 3) / 30, 0, 1)
+    # le ombre dei monti sono macchie piccole: resta mare solo dove lo e' anche tutt'intorno
+    largo = np.asarray(Image.fromarray((mare * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(9))).astype(np.float32) / 255
+    mare = mare * np.clip((largo - .38) / .2, 0, 1)
     m = np.asarray(Image.fromarray((mare * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(1.6))).astype(np.float32)[..., None] / 255
-    lum = a.mean(2, keepdims=True)
     t = 255 * np.power(np.clip(a / 255, 0, 1), .80) * 1.04
     t = t + (t - t.mean(2, keepdims=True)) * .12
-    blu = np.array([20., 54., 92.]) + (np.clip(lum, 20, 60) - 34) * .35
+    blu = np.array([19., 55., 95.])
     return Image.fromarray(np.clip(t * (1 - m) + blu * m, 0, 255).astype(np.uint8))
 
 
@@ -100,12 +102,13 @@ def fai(a):
             im.paste(prendi(z + 1, 2 * x + i, 2 * y + j), (256 * i, 256 * j))
     p = f"{uscita}/{z}/{x}"
     os.makedirs(p, exist_ok=True)
-    colore(im).save(f"{p}/{y}.webp", quality=54 if z > 8 else 66, method=6)
+    colore(im).save(f"{p}/{y}.webp", quality=38 if z > 8 else 60, method=6)
     return os.path.getsize(f"{p}/{y}.webp")
 
 
 if __name__ == "__main__":
     P = piano()
+    # tutto insieme sotto i 50 MB: oltre, la rete di distribuzione non lo accetta
     L = [(z, x, y, sys.argv[1]) for z in sorted(P) for x, y in sorted(P[z])]
     print({z: len(v) for z, v in P.items()}, len(L))
     if len(sys.argv) > 2:
