@@ -1,0 +1,38 @@
+name: Prezzi di ogni data
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [prezzi_giorno.py, .github/workflows/prezzi-giorno.yml]
+  schedule:
+    - cron: "13 * * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: prezzi-giorno
+  cancel-in-progress: false
+
+jobs:
+  giorni:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install requests gspread google-auth
+      - name: Legge i prezzi
+        run: |
+          git clone -q --depth 1 -b dati "https://github.com/${{ github.repository }}" /tmp/dati
+          curl -sf "https://raw.githubusercontent.com/${{ github.repository }}/giorni/giorni.json" -o /tmp/dati/giorni.json || true
+          python -u prezzi_giorno.py /tmp/dati
+      - name: Pubblica nel ramo giorni
+        run: |
+          mkdir /tmp/out && cp /tmp/dati/giorni.json /tmp/out/ && cd /tmp/out && git init -q -b giorni
+          git config user.name github-actions && git config user.email actions@users.noreply.github.com
+          git add giorni.json && git commit -qm "Prezzi di ogni data"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" giorni
