@@ -22,6 +22,7 @@ QSR, NAP = (40.6204, 14.9113), (40.8860, 14.2908)
 ORARI = "https://flysalerno.net/flights/api.php?action=live"
 CIELO = "https://api.adsb.lol/v2/point/40.62/14.91/45"
 PER_NOME = "https://api.adsb.lol/v2/callsign/"
+POSIZIONE = "https://flysalerno.net/flights/aereo.php?hex="  # il sito salva ogni posizione: cosi' la rotta vera e' completa
 AIRLABS = "https://flysalerno.net/flights/marche.php"
 TIPI = "https://raw.githubusercontent.com/unrealuke2757/monitor-aeroitalia-qsr/dati/orari.json"
 SCALI = {"GOA": (44.413, 8.838), "TRN": (45.200, 7.650), "TRS": (45.827, 13.472), "MXP": (45.630, 8.723), "LIN": (45.445, 9.277),
@@ -174,6 +175,15 @@ def per_hex(v, codice):
     return None
 
 
+def in_volo(v, x, adesso):
+    """Il volo e' in aria adesso, a giudicare dall'orario: gli si chiede la posizione per disegnare la rotta."""
+    if v["canc"] or not x.get("hex") or x.get("conf") is False or v["altro"] not in SCALI:
+        return False
+    dura = 35 + miglia(SCALI[v["altro"]], QSR) / 5.5
+    m = (adesso - v["quando"]).total_seconds() / 60
+    return -5 <= m <= dura + 15 if v["verso"] == "dep" else -dura - 10 <= m <= 20
+
+
 def cerca_presto(v, adesso):
     """Arrivi ancora lontani: si cerca il numero di volo appena l'aereo decolla dall'altra citta'."""
     sigla, n, scalo = v["volo"][:2], numero(v["volo"]), SCALI.get(v["altro"])
@@ -306,7 +316,7 @@ def main(path):
     if os.environ.get("PROVA") == "1":
         c = leggi(CIELO).get("ac") or []
         print(f"[PROVA] aerei entro 45 miglia: {len(c)}", [(a.get("flight", "").strip(), a.get("r"), a.get("t"), a.get("alt_baro")) for a in c][:10])
-    ultimo, tipi, presto = 0, {}, 0
+    ultimo, tipi, presto, passi = 0, {}, 0, {}
     try:
         for d, L in leggi(TIPI)["voli"].items():
             for q in L:
@@ -357,8 +367,17 @@ def main(path):
         # voli vicini ancora senza due prove: per questi vale la pena restare
         vicini = [v for k, v in tab.items() if righe[k]["stato"] != "cancellato" and righe[k].get("conf") is not True
                   and -FINESTRA <= (v["quando"] - adesso).total_seconds() / 60 <= ATTESA]
-        if not attesi and not vicini:
+        volanti = [k for k, v in tab.items() if in_volo(v, righe[k], adesso)]
+        if not attesi and not vicini and not volanti:
             break
+        for k in volanti:
+            if time.time() - passi.get(k, 0) >= 55:
+                passi[k] = time.time()
+                try:
+                    tr = leggi(POSIZIONE + righe[k]["hex"]).get("tr") or []
+                    print(f"[ROTTA] {righe[k]['volo']}: {len(tr)} punti")
+                except (OSError, ValueError, AttributeError) as e:
+                    print(f"[AVVISO] rotta {righe[k]['volo']}: {e}")
         try:
             cielo = (leggi(CIELO).get("ac") or []) if attesi else []
         except (OSError, ValueError) as e:
