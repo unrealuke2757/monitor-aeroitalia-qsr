@@ -1,0 +1,85 @@
+{
+"fonte": "adsb.lol (ODbL)",
+"aggiornato": "2026-12-27 01:38",
+"giorni": {
+"2026-12-27": {
+"previsti": 8,
+"atteso": 8
+}
+},
+"aerei": {},
+"voli": [
+{
+"d": "2026-12-27",
+"sched": "13:00",
+"volo": "XZ2034",
+"verso": "dep",
+"altro": "TRN",
+"comp": "Aeroitalia",
+"stato": "atteso"
+},
+{
+"d": "2026-12-27",
+"sched": "13:00",
+"volo": "XZ2037",
+"verso": "arr",
+"altro": "GOA",
+"comp": "Aeroitalia",
+"stato": "atteso"
+},
+{
+"d": "2026-12-27",
+"sched": "13:50",
+"volo": "XZ2036",
+"verso": "dep",
+"altro": "GOA",
+"comp": "Aeroitalia",
+"stato": "atteso"
+},
+{
+"d": "2026-12-27",
+"sched": "15:00",
+"volo": "XZ2039",
+"verso": "arr",
+"altro": "TRS",
+"comp": "Aeroitalia",
+"stato": "atteso"
+},
+{
+"d": "2026-12-27",
+"sched": "16:00",
+"volo": "XZ2038",
+"verso": "dep",
+"altro": "TRS",
+"comp": "Aeroitalia",
+"stato": "atteso"
+},
+{
+"d": "2026-12-27",
+"sched": "17:10",
+"volo": "XZ2035",
+"verso": "arr",
+"altro": "TRN",
+"comp": "Aeroitalia",
+"stato": "atteso"
+},
+{
+"d": "2026-12-27",
+"sched": "18:00",
+"volo": "XZ2032",
+"verso": "dep",
+"altro": "MXP",
+"comp": "Aeroitalia",
+"stato": "atteso"
+},
+{
+"d": "2026-12-27",
+"sched": "21:50",
+"volo": "XZ2033",
+"verso": "arr",
+"altro": "MXP",
+"comp": "Aeroitalia",
+"stato": "atteso"
+}
+]
+}
