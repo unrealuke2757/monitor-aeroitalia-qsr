@@ -51,14 +51,22 @@ def tariffe(kiwi, voli, oggi):
     "s": 1 = prezzo con uno scalo (Kiwi non vende i diretti WizzAir): il sito lo scrive.
     Il prezzo WizzAir resta solo se manca una lettura Kiwi e il sito non lo mostra per l'acquisto."""
     out = {}
+    def valida(x):
+        return x and x["d"] >= oggi and (date.fromisoformat(oggi) - date.fromisoformat(x["il"])).days <= 10
+
     for cod, x in kiwi.items():
-        if x["d"] >= oggi and (date.fromisoformat(oggi) - date.fromisoformat(x["il"])).days <= 10:
+        if cod.startswith("_"):  # _vend: quale compagnia si vende su Trip.com
+            continue
+        if valida(x):
             out[cod] = {"p": x["p"], "d": x["d"], "f": "Kiwi.com scalo" if x.get("s") else "Kiwi.com", "il": x["il"]}
     for f in voli:
         da, a = f["rt"].split("-")[:2]
         if f["c"] == "WizzAir" and da == "QSR" and f["v"] == "EUR" and f["p"] and f["d"] >= oggi:
             if a not in out or out[a]["f"] == "WizzAir" and f["p"] < out[a]["p"]:
                 out[a] = {"p": f["p"], "d": f["d"], "f": "WizzAir", "il": oggi}
+    for cod, x in kiwi.items():  # "t" = stessa rotta letta su Trip.com
+        if not cod.startswith("_") and valida(x.get("t")):
+            out.setdefault(cod, {"p": 0, "d": "", "f": "", "il": ""})["t"] = x["t"]
     return out
 
 
@@ -140,7 +148,7 @@ def main(path):
         kiwi = {}
     rotte = tariffe(kiwi, voli, ora[:10])
     with open(os.path.join(os.path.dirname(path) or ".", "tariffe.json"), "w", encoding="utf-8") as fh:
-        json.dump({"aggiornato": ora, "rotte": rotte}, fh, separators=(",", ":"))
+        json.dump({"aggiornato": ora, "rotte": rotte, "vend": kiwi.get("_vend", {})}, fh, separators=(",", ":"))
     print(f"[OK] tariffe: {', '.join(sorted(rotte))}")
     schede = {}
     for nome in ORARI:
