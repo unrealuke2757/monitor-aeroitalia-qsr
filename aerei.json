@@ -1,6 +1,6 @@
 {
 "fonte": "adsb.lol (ODbL), AirLabs",
-"aggiornato": "2026-12-27 14:12",
+"aggiornato": "2026-12-27 14:21",
 "giorni": {
 "2026-12-27": {
 "previsti": 8,
@@ -124,6 +124,12 @@
 "ft": 6925,
 "ora": "14:12",
 "forte": true
+},
+"airlabs": {
+"reg": "9H-RFD",
+"tipo": "AT76",
+"hex": "4d207b",
+"ora": "14:21"
 }
 },
 "ora": "14:12",
