@@ -47,11 +47,12 @@ def andamento(vecchio, voli, giorno):
 def tariffe(kiwi, voli, oggi):
     """Il prezzo piu' basso da Salerno per singolo aeroporto, per il sito.
     kiwi.json: letture settimanali su Kiwi (solo diretti); scadono dopo 10 giorni o quando il volo e' partito.
-    Wizz: Kiwi non vende questi voli diretti, quindi vale il prezzo della compagnia."""
+    "s": 1 = prezzo con uno scalo (Kiwi non vende i diretti WizzAir): il sito lo scrive.
+    Il prezzo WizzAir resta solo se manca una lettura Kiwi e il sito non lo mostra per l'acquisto."""
     out = {}
     for cod, x in kiwi.items():
         if x["d"] >= oggi and (date.fromisoformat(oggi) - date.fromisoformat(x["il"])).days <= 10:
-            out[cod] = {"p": x["p"], "d": x["d"], "f": "Kiwi.com", "il": x["il"]}
+            out[cod] = {"p": x["p"], "d": x["d"], "f": "Kiwi.com scalo" if x.get("s") else "Kiwi.com", "il": x["il"]}
     for f in voli:
         da, a = f["rt"].split("-")[:2]
         if f["c"] == "WizzAir" and da == "QSR" and f["v"] == "EUR" and f["p"] and f["d"] >= oggi:
