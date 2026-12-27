@@ -1,6 +1,8 @@
 {
  "_vend": {
-  "WizzAir": "trip"
+  "WizzAir": "trip",
+  "Aeroitalia": "trip",
+  "Ryanair": "trip"
  },
  "BGY": {
   "p": 19,

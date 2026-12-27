@@ -18,8 +18,9 @@ import monitor_qsr_navitaire as xz
 
 ROMA = ZoneInfo("Europe/Rome")
 ROTTE_XZ = ["MXP", "GOA", "TRS", "TRN"]
-# euro in piu' sul prezzo della compagnia: confronto del 27/12/2026 (easyJet su 415 voli, quasi sempre fra 14 e 17)
-SCARTO = {"Aeroitalia": 4.0, "Ryanair": 4.0, "easyJet": 16.0, "WizzAir": 0.0}
+# euro in piu' sul prezzo della compagnia, confronto del 27/12/2026: Trip.com per Aeroitalia, Ryanair e WizzAir,
+# Kiwi.com per easyJet (415 voli, quasi sempre fra 14 e 17)
+SCARTO = {"Aeroitalia": 1.0, "Ryanair": 2.0, "easyJet": 16.0, "WizzAir": 0.0}
 UA = {"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36", "accept": "application/json"}
 
 
