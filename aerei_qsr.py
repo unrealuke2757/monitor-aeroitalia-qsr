@@ -159,6 +159,21 @@ def decidi(x):
             x["conf"] = False
 
 
+def per_hex(v, codice):
+    """L'aereo indicato da AirLabs: il transponder conferma se lo vede davvero su quella tratta (a volte senza numero di volo)."""
+    scalo = SCALI.get(v["altro"])
+    if not codice or not scalo:
+        return None
+    for a in leggi("https://api.adsb.lol/v2/hex/" + codice).get("ac") or []:
+        nome = (a.get("flight") or "").strip()
+        if not a.get("r") or a.get("lat") is None or (quota(a) or 0) < 500 or (nome and nome[3:].lstrip("0") != numero(v["volo"])):
+            continue
+        qui = (a["lat"], a["lon"])
+        if miglia(scalo, qui) + miglia(qui, QSR) <= 1.35 * miglia(scalo, QSR) + 25:
+            return a
+    return None
+
+
 def cerca_presto(v, adesso):
     """Arrivi ancora lontani: si cerca il numero di volo appena l'aereo decolla dall'altra citta'."""
     sigla, n, scalo = v["volo"][:2], numero(v["volo"]), SCALI.get(v["altro"])
@@ -329,7 +344,7 @@ def main(path):
                 manca = (v["quando"] - adesso).total_seconds() / 60
                 if v["verso"] == "arr" and FINESTRA < manca <= 170 and "adsb" not in righe[k].get("p", {}) and not v["canc"]:
                     try:
-                        a = cerca_presto(v, adesso)
+                        a = cerca_presto(v, adesso) or per_hex(v, righe[k].get("p", {}).get("airlabs", {}).get("hex"))
                     except (OSError, ValueError) as e:
                         print(f"[AVVISO] {v['volo']}: {e}")
                         continue
