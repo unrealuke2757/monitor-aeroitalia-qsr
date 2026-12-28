@@ -1,6 +1,6 @@
 {
 "fonte": "adsb.lol (ODbL), AirLabs",
-"aggiornato": "2026-12-28 11:51",
+"aggiornato": "2026-12-28 12:46",
 "giorni": {
 "2026-12-27": {
 "previsti": 8,
@@ -8,9 +8,9 @@
 },
 "2026-12-28": {
 "previsti": 12,
-"visto": 3,
-"atteso": 8,
-"dedotto": 1
+"visto": 4,
+"atteso": 6,
+"dedotto": 2
 }
 },
 "aerei": {
@@ -25,10 +25,10 @@
 "9H-RFD": {
 "mod": "ATR 72-600",
 "comp": "Aeroitalia",
-"voli": 2,
-"giorni": 1,
+"voli": 4,
+"giorni": 2,
 "prima": "2026-12-27",
-"ultima": "2026-12-27"
+"ultima": "2026-12-28"
 },
 "9H-MMU": {
 "mod": "ATR 72-600",
@@ -414,8 +414,23 @@
 "verso": "arr",
 "altro": "GOA",
 "comp": "Aeroitalia",
-"stato": "atteso",
-"previsto": "AT76"
+"stato": "visto",
+"previsto": "AT76",
+"p": {
+"airlabs": {
+"reg": "9H-RFD",
+"tipo": "AT76",
+"hex": "4d207b",
+"ora": "12:46"
+}
+},
+"reg": "9H-RFD",
+"tipo": "AT76",
+"mod": "ATR 72-600",
+"hex": "4d207b",
+"ora": "12:46",
+"ft": null,
+"conf": null
 },
 {
 "d": "2026-12-28",
@@ -439,8 +454,13 @@
 "verso": "dep",
 "altro": "GOA",
 "comp": "Aeroitalia",
-"stato": "atteso",
-"previsto": "AT76"
+"stato": "dedotto",
+"previsto": "AT76",
+"reg": "9H-RFD",
+"mod": "ATR 72-600",
+"tipo": "AT76",
+"hex": "4d207b",
+"conf": null
 },
 {
 "d": "2026-12-28",
