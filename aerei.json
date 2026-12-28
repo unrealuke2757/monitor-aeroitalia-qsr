@@ -1,10 +1,14 @@
 {
 "fonte": "adsb.lol (ODbL), AirLabs",
-"aggiornato": "2026-12-27 21:24",
+"aggiornato": "2026-12-28 06:07",
 "giorni": {
 "2026-12-27": {
 "previsti": 8,
 "visto": 8
+},
+"2026-12-28": {
+"previsti": 12,
+"atteso": 12
 }
 },
 "aerei": {
@@ -291,6 +295,126 @@
 },
 "ora": "21:24",
 "ft": 2050
+},
+{
+"d": "2026-12-28",
+"sched": "07:10",
+"volo": "XZ2030",
+"verso": "dep",
+"altro": "MXP",
+"comp": "Aeroitalia",
+"stato": "atteso",
+"previsto": "E195"
+},
+{
+"d": "2026-12-28",
+"sched": "11:00",
+"volo": "XZ2031",
+"verso": "arr",
+"altro": "MXP",
+"comp": "Aeroitalia",
+"stato": "atteso",
+"previsto": "E195"
+},
+{
+"d": "2026-12-28",
+"sched": "13:00",
+"volo": "XZ2034",
+"verso": "dep",
+"altro": "TRN",
+"comp": "Aeroitalia",
+"stato": "atteso",
+"previsto": "E195"
+},
+{
+"d": "2026-12-28",
+"sched": "13:15",
+"volo": "XZ2039",
+"verso": "arr",
+"altro": "TRS",
+"comp": "Aeroitalia",
+"stato": "atteso",
+"previsto": "AT76"
+},
+{
+"d": "2026-12-28",
+"sched": "14:00",
+"volo": "XZ2037",
+"verso": "arr",
+"altro": "GOA",
+"comp": "Aeroitalia",
+"stato": "atteso",
+"previsto": "AT76"
+},
+{
+"d": "2026-12-28",
+"sched": "14:20",
+"volo": "XZ2038",
+"verso": "dep",
+"altro": "TRS",
+"comp": "Aeroitalia",
+"stato": "atteso",
+"previsto": "AT76"
+},
+{
+"d": "2026-12-28",
+"sched": "14:40",
+"volo": "XZ2036",
+"verso": "dep",
+"altro": "GOA",
+"comp": "Aeroitalia",
+"stato": "atteso",
+"previsto": "AT76"
+},
+{
+"d": "2026-12-28",
+"sched": "15:05",
+"volo": "FR4786",
+"verso": "arr",
+"altro": "BGY",
+"comp": "Ryanair",
+"stato": "atteso",
+"previsto": "B38M"
+},
+{
+"d": "2026-12-28",
+"sched": "15:30",
+"volo": "FR4787",
+"verso": "dep",
+"altro": "BGY",
+"comp": "Ryanair",
+"stato": "atteso",
+"previsto": "B38M"
+},
+{
+"d": "2026-12-28",
+"sched": "17:10",
+"volo": "XZ2035",
+"verso": "arr",
+"altro": "TRN",
+"comp": "Aeroitalia",
+"stato": "atteso",
+"previsto": "E195"
+},
+{
+"d": "2026-12-28",
+"sched": "18:00",
+"volo": "XZ2032",
+"verso": "dep",
+"altro": "MXP",
+"comp": "Aeroitalia",
+"stato": "atteso",
+"previsto": "E195"
+},
+{
+"d": "2026-12-28",
+"sched": "21:50",
+"volo": "XZ2033",
+"verso": "arr",
+"altro": "MXP",
+"comp": "Aeroitalia",
+"stato": "atteso",
+"previsto": "E195"
 }
 ]
 }
