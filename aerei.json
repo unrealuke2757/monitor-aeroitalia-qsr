@@ -1,6 +1,6 @@
 {
 "fonte": "adsb.lol (ODbL), AirLabs",
-"aggiornato": "2026-12-28 15:54",
+"aggiornato": "2026-12-28 18:12",
 "giorni": {
 "2026-12-27": {
 "previsti": 8,
@@ -8,16 +8,16 @@
 },
 "2026-12-28": {
 "previsti": 12,
-"visto": 8,
+"visto": 9,
 "da verificare": 2,
-"atteso": 2
+"dedotto": 1
 }
 },
 "aerei": {
 "SX-RMA": {
 "mod": "Embraer E195",
 "comp": "Aeroitalia",
-"voli": 8,
+"voli": 10,
 "giorni": 2,
 "prima": "2026-12-27",
 "ultima": "2026-12-28"
@@ -625,8 +625,25 @@
 "verso": "dep",
 "altro": "MXP",
 "comp": "Aeroitalia",
-"stato": "atteso",
-"previsto": "E195"
+"stato": "visto",
+"previsto": "E195",
+"p": {
+"adsb": {
+"reg": "SX-RMA",
+"tipo": "E195",
+"hex": "46c9a1",
+"ft": 6950,
+"ora": "18:12",
+"forte": true
+}
+},
+"reg": "SX-RMA",
+"tipo": "E195",
+"mod": "Embraer E195",
+"hex": "46c9a1",
+"ora": "18:12",
+"ft": 6950,
+"conf": true
 },
 {
 "d": "2026-12-28",
@@ -635,8 +652,13 @@
 "verso": "arr",
 "altro": "MXP",
 "comp": "Aeroitalia",
-"stato": "atteso",
-"previsto": "E195"
+"stato": "dedotto",
+"previsto": "E195",
+"reg": "SX-RMA",
+"mod": "Embraer E195",
+"tipo": "E195",
+"hex": "46c9a1",
+"conf": null
 }
 ]
 }
