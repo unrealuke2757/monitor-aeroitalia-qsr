@@ -1,6 +1,6 @@
 {
 "fonte": "adsb.lol (ODbL), AirLabs",
-"aggiornato": "2026-12-28 09:35",
+"aggiornato": "2026-12-28 09:36",
 "giorni": {
 "2026-12-27": {
 "previsti": 8,
@@ -350,10 +350,18 @@
 "tipo": "E195",
 "hex": "46c9a1",
 "ora": "09:35"
+},
+"adsb": {
+"reg": "SX-RMA",
+"tipo": "E195",
+"hex": "46c9a1",
+"ft": 0,
+"ora": "09:36",
+"forte": true
 }
 },
-"ora": "09:35",
-"ft": null
+"ora": "09:36",
+"ft": 0
 },
 {
 "d": "2026-12-28",
