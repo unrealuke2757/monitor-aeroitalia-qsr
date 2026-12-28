@@ -1,6 +1,6 @@
 {
 "fonte": "adsb.lol (ODbL), AirLabs",
-"aggiornato": "2026-12-28 12:46",
+"aggiornato": "2026-12-28 12:49",
 "giorni": {
 "2026-12-27": {
 "previsti": 8,
@@ -422,15 +422,23 @@
 "tipo": "AT76",
 "hex": "4d207b",
 "ora": "12:46"
+},
+"adsb": {
+"reg": "9H-RFD",
+"tipo": "AT76",
+"hex": "4d207b",
+"ft": 9350,
+"ora": "12:49",
+"forte": true
 }
 },
 "reg": "9H-RFD",
 "tipo": "AT76",
 "mod": "ATR 72-600",
 "hex": "4d207b",
-"ora": "12:46",
-"ft": null,
-"conf": null
+"ora": "12:49",
+"ft": 9350,
+"conf": true
 },
 {
 "d": "2026-12-28",
