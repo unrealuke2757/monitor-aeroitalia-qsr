@@ -1,6 +1,6 @@
 {
 "fonte": "adsb.lol (ODbL), AirLabs",
-"aggiornato": "2026-12-28 14:50",
+"aggiornato": "2026-12-28 15:32",
 "giorni": {
 "2026-12-27": {
 "previsti": 8,
@@ -8,9 +8,9 @@
 },
 "2026-12-28": {
 "previsti": 12,
-"visto": 6,
+"visto": 7,
 "da verificare": 2,
-"dedotto": 2,
+"dedotto": 1,
 "atteso": 2
 }
 },
@@ -587,13 +587,25 @@
 "verso": "arr",
 "altro": "TRN",
 "comp": "Aeroitalia",
-"stato": "dedotto",
+"stato": "visto",
 "previsto": "E195",
 "reg": "SX-RMA",
 "mod": "Embraer E195",
 "tipo": "E195",
 "hex": "46c9a1",
-"conf": null
+"conf": true,
+"p": {
+"adsb": {
+"reg": "SX-RMA",
+"tipo": "E195",
+"hex": "46c9a1",
+"ft": 0,
+"ora": "15:32",
+"forte": true
+}
+},
+"ora": "15:32",
+"ft": 0
 },
 {
 "d": "2026-12-28",
