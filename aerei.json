@@ -1,6 +1,6 @@
 {
 "fonte": "adsb.lol (ODbL), AirLabs",
-"aggiornato": "2026-12-28 20:38",
+"aggiornato": "2026-12-29 06:50",
 "giorni": {
 "2026-12-27": {
 "previsti": 8,
@@ -10,6 +10,10 @@
 "previsti": 12,
 "visto": 10,
 "da verificare": 2
+},
+"2026-12-29": {
+"previsti": 6,
+"atteso": 6
 }
 },
 "aerei": {
@@ -670,6 +674,66 @@
 },
 "ora": "20:38",
 "ft": 3925
+},
+{
+"d": "2026-12-29",
+"sched": "07:10",
+"volo": "XZ2030",
+"verso": "dep",
+"altro": "MXP",
+"comp": "Aeroitalia",
+"stato": "atteso",
+"previsto": "E195"
+},
+{
+"d": "2026-12-29",
+"sched": "11:00",
+"volo": "XZ2031",
+"verso": "arr",
+"altro": "MXP",
+"comp": "Aeroitalia",
+"stato": "atteso",
+"previsto": "E195"
+},
+{
+"d": "2026-12-29",
+"sched": "18:00",
+"volo": "XZ2032",
+"verso": "dep",
+"altro": "MXP",
+"comp": "Aeroitalia",
+"stato": "atteso",
+"previsto": "E195"
+},
+{
+"d": "2026-12-29",
+"sched": "21:50",
+"volo": "XZ2033",
+"verso": "arr",
+"altro": "MXP",
+"comp": "Aeroitalia",
+"stato": "atteso",
+"previsto": "E195"
+},
+{
+"d": "2026-12-29",
+"sched": "22:15",
+"volo": "FR4786",
+"verso": "arr",
+"altro": "BGY",
+"comp": "Ryanair",
+"stato": "atteso",
+"previsto": "B738"
+},
+{
+"d": "2026-12-29",
+"sched": "22:40",
+"volo": "FR4787",
+"verso": "dep",
+"altro": "BGY",
+"comp": "Ryanair",
+"stato": "atteso",
+"previsto": "B738"
 }
 ]
 }
