@@ -1,6 +1,6 @@
 {
 "fonte": "adsb.lol (ODbL), AirLabs",
-"aggiornato": "2026-12-29 23:19",
+"aggiornato": "2026-12-29 23:21",
 "giorni": {
 "2026-12-27": {
 "previsti": 8,
@@ -13,8 +13,7 @@
 },
 "2026-12-29": {
 "previsti": 6,
-"visto": 5,
-"dedotto": 1
+"visto": 6
 },
 "2026-12-30": {
 "previsti": 1,
@@ -835,7 +834,7 @@
 "hex": "4d2286",
 "ora": "21:30",
 "ft": null,
-"conf": null
+"conf": true
 },
 {
 "d": "2026-12-29",
@@ -844,13 +843,25 @@
 "verso": "dep",
 "altro": "BGY",
 "comp": "Ryanair",
-"stato": "dedotto",
+"stato": "visto",
 "previsto": "B738",
 "reg": "9H-QDP",
 "mod": "Boeing 737-800",
 "tipo": "B738",
 "hex": "4d2286",
-"conf": null
+"conf": true,
+"p": {
+"adsb": {
+"reg": "9H-QDP",
+"tipo": "B738",
+"hex": "4d2286",
+"ft": 5250,
+"ora": "23:21",
+"forte": false
+}
+},
+"ora": "23:21",
+"ft": 5250
 },
 {
 "d": "2026-12-30",
