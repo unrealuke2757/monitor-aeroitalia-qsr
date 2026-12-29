@@ -1,6 +1,6 @@
 {
 "fonte": "adsb.lol (ODbL), AirLabs",
-"aggiornato": "2026-12-29 23:21",
+"aggiornato": "2026-12-29 23:31",
 "giorni": {
 "2026-12-27": {
 "previsti": 8,
@@ -858,6 +858,12 @@
 "ft": 5250,
 "ora": "23:21",
 "forte": false
+},
+"airlabs": {
+"reg": "9H-QDP",
+"tipo": "B738",
+"hex": "4d2286",
+"ora": "23:31"
 }
 },
 "ora": "23:21",
