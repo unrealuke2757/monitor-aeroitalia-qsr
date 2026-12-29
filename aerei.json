@@ -1,6 +1,6 @@
 {
 "fonte": "adsb.lol (ODbL), AirLabs",
-"aggiornato": "2026-12-29 19:02",
+"aggiornato": "2026-12-29 23:19",
 "giorni": {
 "2026-12-27": {
 "previsti": 8,
@@ -13,9 +13,12 @@
 },
 "2026-12-29": {
 "previsti": 6,
-"visto": 3,
-"dedotto": 1,
-"atteso": 2
+"visto": 5,
+"dedotto": 1
+},
+"2026-12-30": {
+"previsti": 1,
+"atteso": 1
 }
 },
 "aerei": {
@@ -50,6 +53,14 @@
 "giorni": 1,
 "prima": "2026-12-28",
 "ultima": "2026-12-28"
+},
+"9H-QDP": {
+"mod": "Boeing 737-800",
+"comp": "Ryanair",
+"voli": 2,
+"giorni": 1,
+"prima": "2026-12-29",
+"ultima": "2026-12-29"
 }
 },
 "voli": [
@@ -783,13 +794,23 @@
 "verso": "arr",
 "altro": "MXP",
 "comp": "Aeroitalia",
-"stato": "dedotto",
+"stato": "visto",
 "previsto": "E195",
 "reg": "SX-RMA",
 "mod": "Embraer E195",
 "tipo": "E195",
 "hex": "46c9a1",
-"conf": null
+"conf": true,
+"p": {
+"airlabs": {
+"reg": "SX-RMA",
+"tipo": "E195",
+"hex": "46c9a1",
+"ora": "21:30"
+}
+},
+"ora": "21:30",
+"ft": null
 },
 {
 "d": "2026-12-29",
@@ -798,8 +819,23 @@
 "verso": "arr",
 "altro": "BGY",
 "comp": "Ryanair",
-"stato": "atteso",
-"previsto": "B738"
+"stato": "visto",
+"previsto": "B738",
+"p": {
+"airlabs": {
+"reg": "9H-QDP",
+"tipo": "B738",
+"hex": "4d2286",
+"ora": "21:30"
+}
+},
+"reg": "9H-QDP",
+"tipo": "B738",
+"mod": "Boeing 737-800",
+"hex": "4d2286",
+"ora": "21:30",
+"ft": null,
+"conf": null
 },
 {
 "d": "2026-12-29",
@@ -808,8 +844,23 @@
 "verso": "dep",
 "altro": "BGY",
 "comp": "Ryanair",
+"stato": "dedotto",
+"previsto": "B738",
+"reg": "9H-QDP",
+"mod": "Boeing 737-800",
+"tipo": "B738",
+"hex": "4d2286",
+"conf": null
+},
+{
+"d": "2026-12-30",
+"sched": "07:10",
+"volo": "O82030",
+"verso": "dep",
+"altro": "MXP",
+"comp": "O8",
 "stato": "atteso",
-"previsto": "B738"
+"previsto": "E195"
 }
 ]
 }
