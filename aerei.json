@@ -1,6 +1,6 @@
 {
 "fonte": "adsb.lol (ODbL), AirLabs",
-"aggiornato": "2026-12-30 12:45",
+"aggiornato": "2026-12-30 13:25",
 "giorni": {
 "2026-12-27": {
 "previsti": 8,
@@ -18,17 +18,19 @@
 "2026-12-30": {
 "previsti": 6,
 "non rilevato": 2,
-"atteso": 4
+"visto": 1,
+"dedotto": 1,
+"atteso": 2
 }
 },
 "aerei": {
 "SX-RMA": {
 "mod": "Embraer E195",
 "comp": "Aeroitalia",
-"voli": 14,
-"giorni": 3,
+"voli": 16,
+"giorni": 4,
 "prima": "2026-12-27",
-"ultima": "2026-12-29"
+"ultima": "2026-12-30"
 },
 "9H-RFD": {
 "mod": "ATR 72-600",
@@ -897,8 +899,25 @@
 "verso": "dep",
 "altro": "TRN",
 "comp": "Aeroitalia",
-"stato": "atteso",
-"previsto": "E195"
+"stato": "visto",
+"previsto": "E195",
+"p": {
+"adsb": {
+"reg": "SX-RMA",
+"tipo": "E195",
+"hex": "46c9a1",
+"ft": 7275,
+"ora": "13:25",
+"forte": true
+}
+},
+"reg": "SX-RMA",
+"tipo": "E195",
+"mod": "Embraer E195",
+"hex": "46c9a1",
+"ora": "13:25",
+"ft": 7275,
+"conf": null
 },
 {
 "d": "2026-12-30",
@@ -907,8 +926,13 @@
 "verso": "arr",
 "altro": "TRN",
 "comp": "Aeroitalia",
-"stato": "atteso",
-"previsto": "E195"
+"stato": "dedotto",
+"previsto": "E195",
+"reg": "SX-RMA",
+"mod": "Embraer E195",
+"tipo": "E195",
+"hex": "46c9a1",
+"conf": null
 },
 {
 "d": "2026-12-30",
