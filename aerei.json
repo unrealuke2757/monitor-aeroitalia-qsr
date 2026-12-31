@@ -1,6 +1,6 @@
 {
 "fonte": "adsb.lol (ODbL), AirLabs",
-"aggiornato": "2026-12-30 20:45",
+"aggiornato": "2026-12-31 13:08",
 "giorni": {
 "2026-12-27": {
 "previsti": 8,
@@ -19,6 +19,10 @@
 "previsti": 6,
 "non rilevato": 2,
 "visto": 4
+},
+"2026-12-31": {
+"previsti": 2,
+"non rilevato": 2
 }
 },
 "aerei": {
@@ -1005,6 +1009,26 @@
 },
 "ora": "20:44",
 "ft": 0
+},
+{
+"d": "2026-12-31",
+"sched": "07:10",
+"volo": "XZ2030",
+"verso": "dep",
+"altro": "MXP",
+"comp": "Aeroitalia",
+"stato": "non rilevato",
+"previsto": "E195"
+},
+{
+"d": "2026-12-31",
+"sched": "11:00",
+"volo": "XZ2031",
+"verso": "arr",
+"altro": "MXP",
+"comp": "Aeroitalia",
+"stato": "non rilevato",
+"previsto": "E195"
 }
 ]
 }
