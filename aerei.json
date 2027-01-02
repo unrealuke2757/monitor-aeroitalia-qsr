@@ -1,6 +1,6 @@
 {
 "fonte": "adsb.lol (ODbL), AirLabs",
-"aggiornato": "2027-01-01 21:31",
+"aggiornato": "2027-01-02 12:17",
 "giorni": {
 "2026-12-27": {
 "previsti": 8,
@@ -27,16 +27,21 @@
 "2027-01-01": {
 "previsti": 2,
 "visto": 2
+},
+"2027-01-02": {
+"previsti": 6,
+"visto": 4,
+"atteso": 2
 }
 },
 "aerei": {
 "SX-RMA": {
 "mod": "Embraer E195",
 "comp": "Aeroitalia",
-"voli": 20,
-"giorni": 5,
+"voli": 22,
+"giorni": 6,
 "prima": "2026-12-27",
-"ultima": "2027-01-01"
+"ultima": "2027-01-02"
 },
 "9H-RFD": {
 "mod": "ATR 72-600",
@@ -49,10 +54,10 @@
 "9H-MMU": {
 "mod": "ATR 72-600",
 "comp": "Aeroitalia",
-"voli": 3,
-"giorni": 2,
+"voli": 5,
+"giorni": 3,
 "prima": "2026-12-27",
-"ultima": "2026-12-28"
+"ultima": "2027-01-02"
 },
 "EI-EBR": {
 "mod": "Boeing 737-800",
@@ -1091,6 +1096,126 @@
 "ora": "21:31",
 "ft": 31000,
 "conf": true
+},
+{
+"d": "2027-01-02",
+"sched": "07:10",
+"volo": "XZ2030",
+"verso": "dep",
+"altro": "MXP",
+"comp": "Aeroitalia",
+"stato": "visto",
+"previsto": "E195",
+"p": {
+"airlabs": {
+"reg": "SX-RMA",
+"tipo": "E195",
+"hex": "46c9a1",
+"ora": "08:13"
+}
+},
+"reg": "SX-RMA",
+"tipo": "E195",
+"mod": "Embraer E195",
+"hex": "46c9a1",
+"ora": "08:13",
+"ft": null,
+"conf": true
+},
+{
+"d": "2027-01-02",
+"sched": "09:40",
+"volo": "XZ2039",
+"verso": "arr",
+"altro": "TRS",
+"comp": "Aeroitalia",
+"stato": "visto",
+"previsto": "AT76",
+"p": {
+"airlabs": {
+"reg": "9H-MMU",
+"tipo": "AT76",
+"hex": "4d207a",
+"ora": "08:13"
+}
+},
+"reg": "9H-MMU",
+"tipo": "AT76",
+"mod": "ATR 72-600",
+"hex": "4d207a",
+"ora": "08:13",
+"ft": null,
+"conf": true
+},
+{
+"d": "2027-01-02",
+"sched": "10:10",
+"volo": "XZ2038",
+"verso": "dep",
+"altro": "TRS",
+"comp": "Aeroitalia",
+"stato": "visto",
+"previsto": "AT76",
+"p": {
+"airlabs": {
+"reg": "9H-MMU",
+"tipo": "AT76",
+"hex": "4d207a",
+"ora": "10:39"
+}
+},
+"reg": "9H-MMU",
+"tipo": "AT76",
+"mod": "ATR 72-600",
+"hex": "4d207a",
+"ora": "10:39",
+"ft": null,
+"conf": true
+},
+{
+"d": "2027-01-02",
+"sched": "11:00",
+"volo": "XZ2031",
+"verso": "arr",
+"altro": "MXP",
+"comp": "Aeroitalia",
+"stato": "visto",
+"previsto": "E195",
+"p": {
+"airlabs": {
+"reg": "SX-RMA",
+"tipo": "E195",
+"hex": "46c9a1",
+"ora": "10:39"
+}
+},
+"reg": "SX-RMA",
+"tipo": "E195",
+"mod": "Embraer E195",
+"hex": "46c9a1",
+"ora": "10:39",
+"ft": null,
+"conf": true
+},
+{
+"d": "2027-01-02",
+"sched": "17:00",
+"volo": "FR4786",
+"verso": "arr",
+"altro": "BGY",
+"comp": "Ryanair",
+"stato": "atteso",
+"previsto": "B738"
+},
+{
+"d": "2027-01-02",
+"sched": "17:25",
+"volo": "FR4787",
+"verso": "dep",
+"altro": "BGY",
+"comp": "Ryanair",
+"stato": "atteso",
+"previsto": "B738"
 }
 ]
 }
